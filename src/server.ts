@@ -283,7 +283,12 @@ import {
   renderCircleHelp,
   renderPeerOk,
 } from "./lib/circle";
-import { alertPhase, leadMinutes, renderOfficialConfirmed, type AlertPhase } from "./lib/pre-alert";
+import {
+  alertPhase,
+  confirmPreAlert,
+  renderOfficialConfirmed,
+  type AlertPhase,
+} from "./lib/pre-alert";
 import { roleOfSource } from "./lib/osint-sources";
 import { updateHistory, type FixPoint } from "./lib/track-history";
 import {
@@ -4117,6 +4122,30 @@ interface StatsHook {
  * тобто найважливіше виглядало як найменш важливе.
  */
 let lastCarrier: CarrierWarning | null = null;
+/**
+ * Остання розіслана звістка про зліт — і на диску, не лише в памʼяті.
+ *
+ * Перезапуск процесу посеред зльоту обнуляв `lastCarrier`, і той самий зліт
+ * розсилався всім удруге, — той самий клас збою, що й повтор «офіційну
+ * оголошено» 23.11: стан «уже сказали» жив коротше, ніж сама подія.
+ */
+const CARRIER_MARKER = "carrier-last";
+let carrierRestored = false;
+
+async function restoreLastCarrier(): Promise<void> {
+  if (carrierRestored) return;
+  carrierRestored = true;
+  try {
+    const raw = await readMarker(CARRIER_MARKER);
+    if (!raw) return;
+    const w = JSON.parse(raw) as Partial<CarrierWarning>;
+    if (typeof w.at === "number" && typeof w.what === "string") {
+      lastCarrier ??= { what: w.what, at: w.at, reports: Number(w.reports) || 1 };
+    }
+  } catch {
+    // Битий файл — гірше не буде: як до цієї правки.
+  }
+}
 
 async function carrierSweep(threats: readonly Threat[], now: number): Promise<void> {
   const token = process.env["TELEGRAM_BOT_TOKEN"];
@@ -4125,8 +4154,12 @@ async function carrierSweep(threats: readonly Threat[], now: number): Promise<vo
   if (!found) return;
   // Одне попередження на зліт, а не на кожен тик: повторюване «готовність»
   // перестає бути попередженням швидше за все інше.
+  await restoreLastCarrier();
   if (warningIsFresh(lastCarrier, now)) return;
   lastCarrier = found;
+  // Записуємо ДО розсилки: впасти посеред неї й після рестарту розіслати
+  // вдруге всім — гірше, ніж недослати хвіст черги.
+  await writeMarker(CARRIER_MARKER, JSON.stringify(found));
 
   const text = renderCarrierWarning(found);
   const subs = (await allSubscribers()).filter(
@@ -4221,7 +4254,10 @@ interface AlertPayload {
   sub: Subscriber;
   text: string;
   keyboard: unknown;
-  /** `null` — це сповіщення про ЧУЖЕ місце, і власний стан людини воно не чіпає. */
+  /**
+   * `null` — сповіщення не про небезпеку над самою людиною (чуже місце,
+   * підтвердження офіційної тривоги), і власний стан людини доставка не чіпає.
+   */
   decision: ReturnType<typeof decideAlert> | null;
   pre: boolean;
   /**
@@ -4467,14 +4503,26 @@ async function personalAlertSweep(): Promise<AlertSweepResult> {
     // Офіційну оголосили після НАШОЇ передтривоги — кажемо, на скільки
     // випередили. Це єдине місце, де бот звітує про власну швидкість, і воно
     // звітує заміряним числом, а не обіцянкою.
-    if (phase === "official" && sub.preAlert && sub.preAlert.oblast === oblast) {
-      const lead = leadMinutes(sub.preAlert.at, now);
+    const confirmed = confirmPreAlert(sub.preAlert, phase, oblast, now);
+    if (confirmed && oblast !== null) {
+      const { lead } = confirmed;
       /*
-       * Заміряне випередження лягає в особисту статистику ОДРАЗУ, а не після
-       * доставки: сам вимір відбувся тут, і втратити його через недоставлене
-       * повідомлення означало б занизити власний звіт на користь собі.
+       * Передтривогу знімаємо й записуємо ДО надсилання, разом із заміряним
+       * випередженням. Саме цього бракувало: мітка лишалась, і кожен
+       * наступний обхід (щохвилини) слав те саме «офіційну оголошено» знову,
+       * поки мітка не застаріла за годину. Краще раз недоставити
+       * підтвердження, ніж годину повторювати його: саму тривогу людина й так
+       * дістає з офіційного обходу.
+       *
+       * Випередження — в статистику одразу, а не після доставки: вимір
+       * відбувся тут, і втратити його через недоставлене повідомлення
+       * означало б занизити власний звіт на користь собі.
        */
-      await putSubscriber({ ...sub, stats: recordLead(sub.stats, lead, now) });
+      await putSubscriber({
+        ...sub,
+        preAlert: confirmed.next,
+        stats: recordLead(sub.stats, lead, now),
+      });
       queue.push({
         chatId: sub.chatId,
         priority: Priority.Routine,
@@ -4483,7 +4531,14 @@ async function personalAlertSweep(): Promise<AlertSweepResult> {
           sub,
           text: renderOfficialConfirmed(oblast, lead),
           keyboard: undefined,
-          decision: { send: true, reason: "офіційну оголошено", ids: [], level: "watch" },
+          /*
+           * Без рішення про небезпеку: це звіт, а не попередження. Із рішенням
+           * доставка проганяла його через `markAlerted` зі старою копією
+           * підписника — та затирала `lastAlertIds` порожнім переліком (і цілі,
+           * про які вже казали, ставали «новими»), а заразом і щойно записані
+           * випередження та зняту передтривогу.
+           */
+          decision: null,
           pre: false,
           oblast,
         },

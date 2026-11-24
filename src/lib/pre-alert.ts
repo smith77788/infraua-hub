@@ -44,6 +44,36 @@ export function alertPhase(official: readonly string[] | null, oblast: string): 
   return official.some((o) => oblastKey(o) === key) ? "official" : "pre";
 }
 
+/** Наша передтривога, що чекає на офіційне оголошення. */
+export interface PreAlertMark {
+  at: number;
+  oblast: string;
+}
+
+/**
+ * Чи пора казати «офіційну оголошено» — і на скільки ми випередили.
+ *
+ * Підтвердження одноразове: воно ГАСИТЬ передтривогу, на якій тримається.
+ * Повертає `null`, коли казати нічого.
+ *
+ * Чому це винесено сюди. Доти обхід перевіряв ту саму умову на місці, слав
+ * підтвердження — і передтривогу не знімав. Тривога над областю триває
+ * годину, обхід іде щохвилини, тож людина щохвилини діставала «🔴 Офіційну
+ * тривогу оголошено — Рівненщина» (23.11, канал, 23:32–23:39 і далі), аж поки
+ * передтривога не застаріла за `PRE_ALERT_TTL_MS`. Тепер зняти мітку — частина
+ * самого рішення, і викликач не може про це забути.
+ */
+export function confirmPreAlert(
+  mark: PreAlertMark | null | undefined,
+  phase: AlertPhase,
+  oblast: string | null,
+  now: number,
+): { lead: number; next: null } | null {
+  if (!mark || phase !== "official" || oblast === null) return null;
+  if (oblastKey(mark.oblast) !== oblastKey(oblast)) return null;
+  return { lead: leadMinutes(mark.at, now), next: null };
+}
+
 /** Скільки хвилин ми випередили офіційне оголошення. */
 export function leadMinutes(preAlertAt: number, officialAt: number): number {
   return Math.max(0, Math.round((officialAt - preAlertAt) / 60_000));

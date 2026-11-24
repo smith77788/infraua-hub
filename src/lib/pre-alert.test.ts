@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 
 import {
   alertPhase,
+  confirmPreAlert,
   leadMinutes,
   leadWorthTelling,
   preAlertFooter,
@@ -81,5 +82,46 @@ describe("фаза за двома словниками назв", () => {
 
   it("місто Київ не зараховується за Київщину", () => {
     expect(alertPhase(["Київська область"], "м. Київ")).toBe("pre");
+  });
+});
+
+describe("confirmPreAlert — підтвердження одноразове", () => {
+  const mark = { at: 0, oblast: "Рівненщина" };
+
+  it("офіційну оголосили після нашої передтривоги — кажемо й знімаємо мітку", () => {
+    expect(confirmPreAlert(mark, "official", "Рівненщина", 5 * 60_000)).toEqual({
+      lead: 5,
+      next: null,
+    });
+  });
+
+  it("наступний обхід під тією самою тривогою мовчить", () => {
+    // 23.11: без зняття мітки канал щохвилини діставав «Офіційну тривогу
+    // оголошено — Рівненщина». Прокручуємо годину обходів по хвилині.
+    let state: typeof mark | null = mark;
+    let sent = 0;
+    for (let minute = 1; minute <= 60; minute++) {
+      const r = confirmPreAlert(state, "official", "Рівненщина", minute * 60_000);
+      if (r) {
+        sent++;
+        state = r.next;
+      }
+    }
+    expect(sent).toBe(1);
+  });
+
+  it("без передтривоги підтверджувати нічого", () => {
+    expect(confirmPreAlert(null, "official", "Рівненщина", 1)).toBeNull();
+    expect(confirmPreAlert(undefined, "official", "Рівненщина", 1)).toBeNull();
+  });
+
+  it("тривоги ще немає чи стан невідомий — мовчимо", () => {
+    expect(confirmPreAlert(mark, "pre", "Рівненщина", 1)).toBeNull();
+    expect(confirmPreAlert(mark, "unknown", "Рівненщина", 1)).toBeNull();
+  });
+
+  it("тривога в іншій області передтривоги не підтверджує", () => {
+    expect(confirmPreAlert(mark, "official", "Волинь", 1)).toBeNull();
+    expect(confirmPreAlert(mark, "official", null, 1)).toBeNull();
   });
 });
