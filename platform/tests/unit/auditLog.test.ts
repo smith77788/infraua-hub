@@ -26,6 +26,27 @@ describe('AuditLog', () => {
     expect(log.all()).toHaveLength(2);
   });
 
+  it('publishes no index entry after an append that the filesystem refused', () => {
+    const log = new AuditLog(filePath);
+    const first = log.append('fixture', 'read_access', { id: 1 });
+    const preserved = filePath + '.preserved';
+    fs.renameSync(filePath, preserved);
+    fs.mkdirSync(filePath);
+    try {
+      expect(() => log.append('uncommitted', 'read_access', { id: 2 })).toThrow();
+      expect(log.size()).toBe(1);
+    } finally {
+      fs.rmdirSync(filePath);
+      fs.renameSync(preserved, filePath);
+    }
+    expect(log.page({ actor: 'uncommitted' }).entries).toEqual([]);
+    expect(log.page({ limit: 2 }).entries).toEqual([first]);
+    const recovered = log.append('fixture', 'read_access', { id: 3 });
+    expect(recovered.seq).toBe(first.seq + 1);
+    expect(recovered.prev_hash).toBe(first.hash);
+    expect(new AuditLog(filePath).verify()).toEqual({ valid: true, brokenAtSeq: null });
+  });
+
   it('detects tampering with a past entry', () => {
     const log = new AuditLog(filePath);
     log.append('actor1', 'action1', { a: 1 });

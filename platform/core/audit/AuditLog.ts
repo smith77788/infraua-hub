@@ -207,14 +207,18 @@ export class AuditLog {
     const line = JSON.stringify(entry) + '\n';
 
     this.ensureCapacity(this.count + 1);
+    const actorId = this.intern(actor, this.actors, this.actorIndex);
+    const actionId = this.intern(action, this.actions, this.actionIndex);
+    const length = Buffer.byteLength(line, 'utf-8');
+    // A refused append must not publish an offset or advance the hash chain.
+    fs.appendFileSync(this.filePath, line, 'utf-8');
+
     this.offsets[this.count] = this.fileSize;
-    this.actorIds[this.count] = this.intern(actor, this.actors, this.actorIndex);
-    this.actionIds[this.count] = this.intern(action, this.actions, this.actionIndex);
+    this.actorIds[this.count] = actorId;
+    this.actionIds[this.count] = actionId;
     this.count += 1;
     this.lastHash = entry.hash;
-    this.fileSize += Buffer.byteLength(line, 'utf-8');
-
-    fs.appendFileSync(this.filePath, line, 'utf-8');
+    this.fileSize += length;
     return entry;
   }
 
