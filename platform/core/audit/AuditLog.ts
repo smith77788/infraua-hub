@@ -119,6 +119,7 @@ export class AuditLog {
 
   private lastHash = GENESIS_HASH;
   private fileSize = 0;
+  private appendNeedsTailCheck = false;
 
   constructor(private readonly filePath: string) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -194,7 +195,27 @@ export class AuditLog {
     }
   }
 
+  /** A failed append may have written bytes before throwing. Leave those
+   * bytes untouched and refuse to build on an unconfirmed tail. This is a
+   * single-writer recovery check, not a file lock or whole-chain verification. */
+  private matchesIndexedTail(): boolean {
+    try {
+      const stat = fs.lstatSync(this.filePath, { throwIfNoEntry: false });
+      if (!stat) return this.fileSize === 0;
+      if (!stat.isFile() || stat.size !== this.fileSize) return false;
+      if (this.count === 0) return true;
+      const [last] = this.readMany([this.count - 1]);
+      const { hash, ...entry } = last;
+      return entry.seq === this.count - 1 && hash === this.lastHash && computeHash(entry) === hash;
+    } catch {
+      return false;
+    }
+  }
+
   append(actor: string, action: string, details: unknown): AuditEntry {
+    if (this.appendNeedsTailCheck && !this.matchesIndexedTail()) {
+      throw new Error('Audit log changed after an append failure');
+    }
     const base = {
       seq: this.count,
       timestamp: new Date().toISOString(),
@@ -211,8 +232,14 @@ export class AuditLog {
     const actionId = this.intern(action, this.actions, this.actionIndex);
     const length = Buffer.byteLength(line, 'utf-8');
     // A refused append must not publish an offset or advance the hash chain.
-    fs.appendFileSync(this.filePath, line, 'utf-8');
+    try {
+      fs.appendFileSync(this.filePath, line, 'utf-8');
+    } catch (error) {
+      this.appendNeedsTailCheck = true;
+      throw error;
+    }
 
+    this.appendNeedsTailCheck = false;
     this.offsets[this.count] = this.fileSize;
     this.actorIds[this.count] = actorId;
     this.actionIds[this.count] = actionId;

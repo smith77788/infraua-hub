@@ -47,6 +47,42 @@ describe('AuditLog', () => {
     expect(new AuditLog(filePath).verify()).toEqual({ valid: true, brokenAtSeq: null });
   });
 
+  for (const changedTail of ['partial-line', 'same-size-record'] as const) {
+    it(`refuses to extend a ${changedTail} after an ambiguous append failure`, () => {
+      const log = new AuditLog(filePath);
+      const first = log.append('fixture', 'read_access', { id: 1 });
+      const committed = fs.readFileSync(filePath, 'utf-8');
+      // Induce an actual append error without altering the committed bytes.
+      const saved = filePath + '.snapshot';
+      fs.renameSync(filePath, saved);
+      fs.mkdirSync(filePath);
+      try {
+        expect(() => log.append('fixture', 'read_access', { id: 2 })).toThrow();
+      } finally {
+        fs.rmdirSync(filePath);
+        fs.renameSync(saved, filePath);
+      }
+      // Reproduce the disk state of an uncertain write or unexpected replacement.
+      const observed = changedTail === 'partial-line'
+        ? committed + '{"seq":1,"actor":"truncated'
+        : committed.replace('"id":1', '"id":9');
+      expect(observed).not.toBe(committed);
+      fs.writeFileSync(filePath, observed, 'utf-8');
+
+      expect(() => log.append('fixture', 'read_access', { id: 3 }))
+        .toThrow('Audit log changed after an append failure');
+      expect(log.size()).toBe(1);
+      expect(fs.readFileSync(filePath, 'utf-8')).toBe(observed);
+
+      // Simulate an operator restoring the known test snapshot, not an auto-repair.
+      fs.writeFileSync(filePath, committed, 'utf-8');
+      const next = log.append('fixture', 'read_access', { id: 4 });
+      expect(next.seq).toBe(1);
+      expect(next.prev_hash).toBe(first.hash);
+      expect(new AuditLog(filePath).verify()).toEqual({ valid: true, brokenAtSeq: null });
+    });
+  }
+
   it('detects tampering with a past entry', () => {
     const log = new AuditLog(filePath);
     log.append('actor1', 'action1', { a: 1 });
