@@ -204,9 +204,21 @@ export class AuditLog {
       if (!stat) return this.fileSize === 0;
       if (!stat.isFile() || stat.size !== this.fileSize) return false;
       if (this.count === 0) return true;
-      const [last] = this.readMany([this.count - 1]);
-      const { hash, ...entry } = last;
-      return entry.seq === this.count - 1 && hash === this.lastHash && computeHash(entry) === hash;
+      const start = this.offsets[this.count - 1];
+      const prefix = start > 0 ? 1 : 0;
+      const frame = Buffer.alloc(this.fileSize - start + prefix);
+      const fd = fs.openSync(this.filePath, 'r');
+      try {
+        const opened = fs.fstatSync(fd);
+        if (!opened.isFile() || opened.size !== this.fileSize) return false;
+        const read = fs.readSync(fd, frame, 0, frame.length, start - prefix);
+        if (read !== frame.length || frame[frame.length - 1] !== 0x0a
+          || (prefix > 0 && frame[0] !== 0x0a)) return false;
+        const { hash, ...entry } = JSON.parse(frame.subarray(prefix, -1).toString('utf-8')) as AuditEntry;
+        return entry.seq === this.count - 1 && hash === this.lastHash && computeHash(entry) === hash;
+      } finally {
+        fs.closeSync(fd);
+      }
     } catch {
       return false;
     }

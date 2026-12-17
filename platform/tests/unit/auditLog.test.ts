@@ -83,6 +83,30 @@ describe('AuditLog', () => {
     });
   }
 
+  it.each(['last', 'preceding'] as const)('requires the %s newline around the indexed tail', (edge) => {
+    const log = new AuditLog(filePath);
+    log.append('fixture', 'read_access', { id: 1 });
+    log.append('fixture', 'read_access', { id: 2 });
+    const committed = fs.readFileSync(filePath, 'utf-8');
+    const saved = filePath + '.snapshot';
+    fs.renameSync(filePath, saved);
+    fs.mkdirSync(filePath);
+    try {
+      expect(() => log.append('fixture', 'read_access', { id: 3 })).toThrow();
+    } finally {
+      fs.rmdirSync(filePath);
+      fs.renameSync(saved, filePath);
+    }
+    const index = edge === 'last' ? committed.length - 1 : committed.indexOf('\n');
+    expect(committed[index]).toBe('\n');
+    const damaged = committed.slice(0, index) + ' ' + committed.slice(index + 1);
+    fs.writeFileSync(filePath, damaged, 'utf-8');
+    expect(() => log.append('fixture', 'read_access', { id: 4 }))
+      .toThrow('Audit log changed after an append failure');
+    expect(log.size()).toBe(2);
+    expect(fs.readFileSync(filePath, 'utf-8')).toBe(damaged);
+  });
+
   it('detects tampering with a past entry', () => {
     const log = new AuditLog(filePath);
     log.append('actor1', 'action1', { a: 1 });
