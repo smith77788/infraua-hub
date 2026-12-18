@@ -26,6 +26,127 @@ describe('AuditLog', () => {
     expect(log.all()).toHaveLength(2);
   });
 
+  it('reads an unframed final record after reopen but does not append to it', () => {
+    const log = new AuditLog(filePath);
+    log.append('fixture', 'start', { name: 'Україна' });
+    const committed = log.append('fixture', 'check', { name: 'перевірка' });
+    const intact = fs.readFileSync(filePath);
+    expect(intact.at(-1)).toBe(10);
+    const unframed = intact.subarray(0, -1);
+    fs.writeFileSync(filePath, unframed);
+
+    const reopened = new AuditLog(filePath);
+    expect(reopened.size()).toBe(2);
+    expect(reopened.page({ limit: 1 }).entries).toEqual([committed]);
+    expect(() => reopened.append('fixture', 'next', {})).toThrow('missing final newline');
+    expect(reopened.size()).toBe(2);
+    expect(fs.readFileSync(filePath)).toEqual(unframed);
+
+    fs.writeFileSync(filePath, intact); // Restore the known synthetic snapshot, then reopen.
+    const recovered = new AuditLog(filePath);
+    expect(recovered.append('fixture', 'next', {}).seq).toBe(2);
+    expect(recovered.verify()).toEqual({ valid: true, brokenAtSeq: null });
+  });
+
+  it('does not append to startup whitespace without a physical delimiter', () => {
+    const log = new AuditLog(filePath);
+    log.append('fixture', 'start', {});
+    const observed = Buffer.concat([fs.readFileSync(filePath), Buffer.from(' ')]);
+    fs.writeFileSync(filePath, observed);
+    const reopened = new AuditLog(filePath);
+    expect(reopened.size()).toBe(1);
+    expect(() => reopened.append('fixture', 'next', {})).toThrow('missing final newline');
+    expect(fs.readFileSync(filePath)).toEqual(observed);
+  });
+
+  it('can append to an existing empty journal', () => {
+    fs.writeFileSync(filePath, '');
+    const log = new AuditLog(filePath);
+    expect(log.append('fixture', 'first', {}).seq).toBe(0);
+    expect(log.verify()).toEqual({ valid: true, brokenAtSeq: null });
+  });
+
+  it('publishes no index entry after an append that the filesystem refused', () => {
+    const log = new AuditLog(filePath);
+    const first = log.append('fixture', 'read_access', { id: 1 });
+    const preserved = filePath + '.preserved';
+    fs.renameSync(filePath, preserved);
+    fs.mkdirSync(filePath);
+    try {
+      expect(() => log.append('uncommitted', 'read_access', { id: 2 })).toThrow();
+      expect(log.size()).toBe(1);
+    } finally {
+      fs.rmdirSync(filePath);
+      fs.renameSync(preserved, filePath);
+    }
+    expect(log.page({ actor: 'uncommitted' }).entries).toEqual([]);
+    expect(log.page({ limit: 2 }).entries).toEqual([first]);
+    const recovered = log.append('fixture', 'read_access', { id: 3 });
+    expect(recovered.seq).toBe(first.seq + 1);
+    expect(recovered.prev_hash).toBe(first.hash);
+    expect(new AuditLog(filePath).verify()).toEqual({ valid: true, brokenAtSeq: null });
+  });
+
+  for (const changedTail of ['partial-line', 'same-size-record'] as const) {
+    it(`refuses to extend a ${changedTail} after an ambiguous append failure`, () => {
+      const log = new AuditLog(filePath);
+      const first = log.append('fixture', 'read_access', { id: 1 });
+      const committed = fs.readFileSync(filePath, 'utf-8');
+      // Induce an actual append error without altering the committed bytes.
+      const saved = filePath + '.snapshot';
+      fs.renameSync(filePath, saved);
+      fs.mkdirSync(filePath);
+      try {
+        expect(() => log.append('fixture', 'read_access', { id: 2 })).toThrow();
+      } finally {
+        fs.rmdirSync(filePath);
+        fs.renameSync(saved, filePath);
+      }
+      // Reproduce the disk state of an uncertain write or unexpected replacement.
+      const observed = changedTail === 'partial-line'
+        ? committed + '{"seq":1,"actor":"truncated'
+        : committed.replace('"id":1', '"id":9');
+      expect(observed).not.toBe(committed);
+      fs.writeFileSync(filePath, observed, 'utf-8');
+
+      expect(() => log.append('fixture', 'read_access', { id: 3 }))
+        .toThrow('Audit log changed after an append failure');
+      expect(log.size()).toBe(1);
+      expect(fs.readFileSync(filePath, 'utf-8')).toBe(observed);
+
+      // Simulate an operator restoring the known test snapshot, not an auto-repair.
+      fs.writeFileSync(filePath, committed, 'utf-8');
+      const next = log.append('fixture', 'read_access', { id: 4 });
+      expect(next.seq).toBe(1);
+      expect(next.prev_hash).toBe(first.hash);
+      expect(new AuditLog(filePath).verify()).toEqual({ valid: true, brokenAtSeq: null });
+    });
+  }
+
+  it.each(['last', 'preceding'] as const)('requires the %s newline around the indexed tail', (edge) => {
+    const log = new AuditLog(filePath);
+    log.append('fixture', 'read_access', { id: 1 });
+    log.append('fixture', 'read_access', { id: 2 });
+    const committed = fs.readFileSync(filePath, 'utf-8');
+    const saved = filePath + '.snapshot';
+    fs.renameSync(filePath, saved);
+    fs.mkdirSync(filePath);
+    try {
+      expect(() => log.append('fixture', 'read_access', { id: 3 })).toThrow();
+    } finally {
+      fs.rmdirSync(filePath);
+      fs.renameSync(saved, filePath);
+    }
+    const index = edge === 'last' ? committed.length - 1 : committed.indexOf('\n');
+    expect(committed[index]).toBe('\n');
+    const damaged = committed.slice(0, index) + ' ' + committed.slice(index + 1);
+    fs.writeFileSync(filePath, damaged, 'utf-8');
+    expect(() => log.append('fixture', 'read_access', { id: 4 }))
+      .toThrow('Audit log changed after an append failure');
+    expect(log.size()).toBe(2);
+    expect(fs.readFileSync(filePath, 'utf-8')).toBe(damaged);
+  });
+
   it('detects tampering with a past entry', () => {
     const log = new AuditLog(filePath);
     log.append('actor1', 'action1', { a: 1 });

@@ -34,7 +34,8 @@ function computeHash(entry: Omit<AuditEntry, 'hash'>): string {
  * its size at the one moment - process start - when the memory is least
  * available.
  */
-function forEachLine(filePath: string, onLine: (line: string, offset: number) => void): number {
+function forEachLine(filePath: string, onLine: (line: string, offset: number) => void):
+  { size: number; terminated: boolean } {
   const fd = fs.openSync(filePath, 'r');
   try {
     const size = fs.fstatSync(fd).size;
@@ -66,7 +67,7 @@ function forEachLine(filePath: string, onLine: (line: string, offset: number) =>
       const line = leftover.toString('utf-8');
       if (line.trim().length > 0) onLine(line, offset);
     }
-    return size;
+    return { size, terminated: leftover.length === 0 };
   } finally {
     fs.closeSync(fd);
   }
@@ -119,6 +120,8 @@ export class AuditLog {
 
   private lastHash = GENESIS_HASH;
   private fileSize = 0;
+  private appendNeedsTailCheck = false;
+  private openedWithUnterminatedTail = false;
 
   constructor(private readonly filePath: string) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -157,7 +160,11 @@ export class AuditLog {
    * start - when the memory is least available and the delay is most visible.
    */
   private rebuildIndex(): void {
-    this.fileSize = forEachLine(this.filePath, (line, offset) => this.indexLine(line, offset));
+    const { size, terminated } = forEachLine(this.filePath, (line, offset) => this.indexLine(line, offset));
+    this.fileSize = size;
+    // A crash can persist the complete JSON object without its final delimiter.
+    // It is readable, but the writer must not concatenate the next line to it.
+    this.openedWithUnterminatedTail = !terminated;
   }
 
   private indexLine(line: string, offset: number): void {
@@ -194,7 +201,42 @@ export class AuditLog {
     }
   }
 
+  /** A failed append may have written bytes before throwing. Leave those
+   * bytes untouched and refuse to build on an unconfirmed tail. This is a
+   * single-writer recovery check, not a file lock or whole-chain verification. */
+  private matchesIndexedTail(): boolean {
+    try {
+      const stat = fs.lstatSync(this.filePath, { throwIfNoEntry: false });
+      if (!stat) return this.fileSize === 0;
+      if (!stat.isFile() || stat.size !== this.fileSize) return false;
+      if (this.count === 0) return true;
+      const start = this.offsets[this.count - 1];
+      const prefix = start > 0 ? 1 : 0;
+      const frame = Buffer.alloc(this.fileSize - start + prefix);
+      const fd = fs.openSync(this.filePath, 'r');
+      try {
+        const opened = fs.fstatSync(fd);
+        if (!opened.isFile() || opened.size !== this.fileSize) return false;
+        const read = fs.readSync(fd, frame, 0, frame.length, start - prefix);
+        if (read !== frame.length || frame[frame.length - 1] !== 0x0a
+          || (prefix > 0 && frame[0] !== 0x0a)) return false;
+        const { hash, ...entry } = JSON.parse(frame.subarray(prefix, -1).toString('utf-8')) as AuditEntry;
+        return entry.seq === this.count - 1 && hash === this.lastHash && computeHash(entry) === hash;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return false;
+    }
+  }
+
   append(actor: string, action: string, details: unknown): AuditEntry {
+    if (this.openedWithUnterminatedTail) {
+      throw new Error('Audit log missing final newline; reopen after recovery');
+    }
+    if (this.appendNeedsTailCheck && !this.matchesIndexedTail()) {
+      throw new Error('Audit log changed after an append failure');
+    }
     const base = {
       seq: this.count,
       timestamp: new Date().toISOString(),
@@ -207,14 +249,24 @@ export class AuditLog {
     const line = JSON.stringify(entry) + '\n';
 
     this.ensureCapacity(this.count + 1);
+    const actorId = this.intern(actor, this.actors, this.actorIndex);
+    const actionId = this.intern(action, this.actions, this.actionIndex);
+    const length = Buffer.byteLength(line, 'utf-8');
+    // A refused append must not publish an offset or advance the hash chain.
+    try {
+      fs.appendFileSync(this.filePath, line, 'utf-8');
+    } catch (error) {
+      this.appendNeedsTailCheck = true;
+      throw error;
+    }
+
+    this.appendNeedsTailCheck = false;
     this.offsets[this.count] = this.fileSize;
-    this.actorIds[this.count] = this.intern(actor, this.actors, this.actorIndex);
-    this.actionIds[this.count] = this.intern(action, this.actions, this.actionIndex);
+    this.actorIds[this.count] = actorId;
+    this.actionIds[this.count] = actionId;
     this.count += 1;
     this.lastHash = entry.hash;
-    this.fileSize += Buffer.byteLength(line, 'utf-8');
-
-    fs.appendFileSync(this.filePath, line, 'utf-8');
+    this.fileSize += length;
     return entry;
   }
 
