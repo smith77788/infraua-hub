@@ -34,7 +34,11 @@ function computeHash(entry: Omit<AuditEntry, 'hash'>): string {
  * its size at the one moment - process start - when the memory is least
  * available.
  */
-function forEachLine(filePath: string, onLine: (line: string, offset: number) => void): number {
+function forEachLine(
+  filePath: string,
+  onLine: (line: string, offset: number) => void,
+  requireFinalDelimiter = false,
+): number {
   const fd = fs.openSync(filePath, 'r');
   try {
     const size = fs.fstatSync(fd).size;
@@ -62,6 +66,9 @@ function forEachLine(filePath: string, onLine: (line: string, offset: number) =>
       buffer = leftover;
     }
 
+    if (requireFinalDelimiter && (position !== size || leftover.length > 0)) {
+      throw new Error('Audit journal is not completely framed');
+    }
     if (leftover.length > 0) {
       const line = leftover.toString('utf-8');
       if (line.trim().length > 0) onLine(line, offset);
@@ -283,16 +290,18 @@ export class AuditLog {
    * most likely to be run against the largest log, and the one that must not
    * be the reason somebody stops running it.
    */
-  verify(): { valid: boolean; brokenAtSeq: number | null } {
-    if (this.count === 0 && !fs.existsSync(this.filePath)) {
+  verify({ requireFinalDelimiter = false }: { requireFinalDelimiter?: boolean } = {}):
+    { valid: boolean; brokenAtSeq: number | null } {
+    if (!requireFinalDelimiter && this.count === 0 && !fs.existsSync(this.filePath)) {
       return { valid: true, brokenAtSeq: null };
     }
 
     let prevHash = GENESIS_HASH;
     let expectedSeq = 0;
     let brokenAtSeq: number | null = null;
+    let readSize: number;
     try {
-      forEachLine(this.filePath, (line) => {
+      const size = forEachLine(this.filePath, (line) => {
         if (brokenAtSeq !== null) return;
         try {
           const { hash, ...rest } = JSON.parse(line) as AuditEntry;
@@ -305,15 +314,22 @@ export class AuditLog {
         } catch {
           brokenAtSeq = expectedSeq;
         }
-      });
-    } catch {
+      }, requireFinalDelimiter);
+      readSize = size;
+    } catch (error) {
+      if (requireFinalDelimiter && this.count === 0 && this.fileSize === 0 &&
+          (error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { valid: true, brokenAtSeq: null };
+      }
       return { valid: false, brokenAtSeq: null };
     }
     if (brokenAtSeq !== null) return { valid: false, brokenAtSeq };
     if (expectedSeq !== this.count) {
       return { valid: false, brokenAtSeq: Math.min(expectedSeq, this.count) };
     }
-    if (prevHash !== this.lastHash) return { valid: false, brokenAtSeq: null };
+    if (prevHash !== this.lastHash || (requireFinalDelimiter && readSize !== this.fileSize)) {
+      return { valid: false, brokenAtSeq: null };
+    }
     return { valid: true, brokenAtSeq: null };
   }
 }

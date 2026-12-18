@@ -1687,7 +1687,9 @@ app.get('/api/platform/audit', (req, res) => {
       verification: { valid: false, brokenAtSeq },
     }));
   };
-  const verification = audit.verify();
+  // This HTTP read has to write its own receipt; local verification can
+  // still inspect a complete but unterminated record without writing to it.
+  const verification = audit.verify({ requireFinalDelimiter: true });
   if (!verification.valid) return unavailable(verification.brokenAtSeq);
   const num = (value: unknown): number | undefined => {
     const parsed = Number(value);
