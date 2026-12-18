@@ -1687,17 +1687,16 @@ app.get('/api/platform/audit', (req, res) => {
       verification: { valid: false, brokenAtSeq },
     }));
   };
-  // This HTTP read has to write its own receipt; local verification can
-  // still inspect a complete but unterminated record without writing to it.
-  const verification = audit.verify({ requireFinalDelimiter: true });
-  if (!verification.valid) return unavailable(verification.brokenAtSeq);
   const num = (value: unknown): number | undefined => {
+    if (typeof value !== 'string' || value === '') return undefined;
     const parsed = Number(value);
-    return typeof value === 'string' && value !== '' && Number.isFinite(parsed) ? parsed : undefined;
+    return Number.isFinite(parsed) ? parsed : undefined;
   };
-  let page;
+  // The response must come from the same read that checked the hash chain.
+  // A healthy verification of one open file cannot validate a later reopen.
+  let snapshot: ReturnType<AuditLog['verifiedPage']>;
   try {
-    page = audit.page({
+    snapshot = audit.verifiedPage({
       limit: num(req.query.limit),
       before: num(req.query.before),
       actor: typeof req.query.actor === 'string' ? req.query.actor : undefined,
@@ -1706,6 +1705,8 @@ app.get('/api/platform/audit', (req, res) => {
   } catch {
     return unavailable(null);
   }
+  const { page, verification } = snapshot;
+  if (!page) return unavailable(verification.brokenAtSeq);
   try {
     res.json({ ...page, verification });
   } catch (error) {
