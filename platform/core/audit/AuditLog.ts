@@ -284,22 +284,36 @@ export class AuditLog {
    * be the reason somebody stops running it.
    */
   verify(): { valid: boolean; brokenAtSeq: number | null } {
-    if (this.count === 0) return { valid: true, brokenAtSeq: null };
+    if (this.count === 0 && !fs.existsSync(this.filePath)) {
+      return { valid: true, brokenAtSeq: null };
+    }
 
     let prevHash = GENESIS_HASH;
+    let expectedSeq = 0;
     let brokenAtSeq: number | null = null;
-
-    forEachLine(this.filePath, (line) => {
-      if (brokenAtSeq !== null) return;
-      const entry = JSON.parse(line) as AuditEntry;
-      const { hash, ...rest } = entry;
-      if (rest.prev_hash !== prevHash || computeHash(rest) !== hash) {
-        brokenAtSeq = entry.seq;
-        return;
-      }
-      prevHash = hash;
-    });
-
-    return { valid: brokenAtSeq === null, brokenAtSeq };
+    try {
+      forEachLine(this.filePath, (line) => {
+        if (brokenAtSeq !== null) return;
+        try {
+          const { hash, ...rest } = JSON.parse(line) as AuditEntry;
+          if (rest.seq !== expectedSeq || rest.prev_hash !== prevHash || computeHash(rest) !== hash) {
+            brokenAtSeq = expectedSeq;
+            return;
+          }
+          expectedSeq++;
+          prevHash = hash;
+        } catch {
+          brokenAtSeq = expectedSeq;
+        }
+      });
+    } catch {
+      return { valid: false, brokenAtSeq: null };
+    }
+    if (brokenAtSeq !== null) return { valid: false, brokenAtSeq };
+    if (expectedSeq !== this.count) {
+      return { valid: false, brokenAtSeq: Math.min(expectedSeq, this.count) };
+    }
+    if (prevHash !== this.lastHash) return { valid: false, brokenAtSeq: null };
+    return { valid: true, brokenAtSeq: null };
   }
 }

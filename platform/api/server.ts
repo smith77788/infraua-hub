@@ -1679,17 +1679,32 @@ app.post('/api/platform/cases/:id/pin', (req, res) => {
  * everywhere after it.
  */
 app.get('/api/platform/audit', (req, res) => {
+  const unavailable = (brokenAtSeq: number | null) => {
+    // Do not append a read receipt to a journal that failed verification.
+    // This response includes no audit data; successful reads still use res.json.
+    res.status(503).type('application/json').send(JSON.stringify({
+      error: 'Audit journal could not be verified',
+      verification: { valid: false, brokenAtSeq },
+    }));
+  };
+  const verification = audit.verify();
+  if (!verification.valid) return unavailable(verification.brokenAtSeq);
   const num = (value: unknown): number | undefined => {
     const parsed = Number(value);
     return typeof value === 'string' && value !== '' && Number.isFinite(parsed) ? parsed : undefined;
   };
-  const page = audit.page({
-    limit: num(req.query.limit),
-    before: num(req.query.before),
-    actor: typeof req.query.actor === 'string' ? req.query.actor : undefined,
-    action: typeof req.query.action === 'string' ? req.query.action : undefined,
-  });
-  res.json({ ...page, verification: audit.verify() });
+  let page;
+  try {
+    page = audit.page({
+      limit: num(req.query.limit),
+      before: num(req.query.before),
+      actor: typeof req.query.actor === 'string' ? req.query.actor : undefined,
+      action: typeof req.query.action === 'string' ? req.query.action : undefined,
+    });
+  } catch {
+    return unavailable(null);
+  }
+  res.json({ ...page, verification });
 });
 
 /**
