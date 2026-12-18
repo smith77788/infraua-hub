@@ -1,47 +1,62 @@
-import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
-import path from 'node:path';
+import { createHash } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, open } from "node:fs/promises";
+import path from "node:path";
 
 const reasons = {
-  anchor: 'missing or invalid trusted snapshot anchor',
-  regular: 'snapshot must be a regular file, not a link',
-  changed: 'snapshot moved or changed during verification',
-  mismatch: 'snapshot differs from the trusted anchor',
-  frame: 'snapshot is missing its final record delimiter',
-  chain: 'the audit chain could not be verified',
-  unreadable: 'the snapshot could not be read',
+  anchor: "missing or invalid trusted snapshot anchor",
+  regular: "snapshot must be a regular file, not a link",
+  changed: "snapshot moved or changed during verification",
+  mismatch: "snapshot differs from the trusted anchor",
+  frame: "snapshot is missing its final record delimiter",
+  chain: "the audit chain could not be verified",
+  unreadable: "the snapshot could not be read",
 };
 
 function deny(code) {
   return { ok: false, reason: reasons[code] };
 }
 
-const same = (a, b) => a.isFile() && b.isFile() &&
-  a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
-  a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+const same = (a, b) =>
+  a.isFile() &&
+  b.isFile() &&
+  a.dev === b.dev &&
+  a.ino === b.ino &&
+  a.size === b.size &&
+  a.mtimeNs === b.mtimeNs &&
+  a.ctimeNs === b.ctimeNs;
 
 /** Offline verification only: the expected values must come from a separately
  * protected checkpoint created at backup time, never from the candidate copy. */
 export async function checkAuditRestore(file, anchor) {
-  if (!Number.isSafeInteger(anchor?.bytes) || anchor.bytes < 0 ||
-      typeof anchor.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(anchor.sha256)) return deny('anchor');
+  if (
+    !Number.isSafeInteger(anchor?.bytes) ||
+    anchor.bytes < 0 ||
+    typeof anchor.sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(anchor.sha256)
+  )
+    return deny("anchor");
 
   let handle;
   try {
     const entry = await lstat(file, { bigint: true });
-    if (!entry.isFile()) return deny('regular');
+    if (!entry.isFile()) return deny("regular");
     handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const before = await handle.stat({ bigint: true });
-    if (!same(entry, before)) return deny('changed');
-    if (before.size !== BigInt(anchor.bytes)) return deny('mismatch');
+    if (!same(entry, before)) return deny("changed");
+    if (before.size !== BigInt(anchor.bytes)) return deny("mismatch");
 
-    const hash = createHash('sha256');
+    const hash = createHash("sha256");
     const buffer = Buffer.alloc(1 << 20);
-    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     const maxFrame = 16 << 20;
-    let bytes = 0, last = -1, entries = 0, broken = false;
-    let previous = '0'.repeat(64), fragments = [], pending = 0;
+    let bytes = 0,
+      last = -1,
+      entries = 0,
+      broken = false;
+    let previous = "0".repeat(64),
+      fragments = [],
+      pending = 0;
 
     // Read the chain from the same pinned descriptor as the checkpoint digest.
     // Mirror AuditLog's on-disk hash format, but require contiguous integers.
@@ -49,11 +64,17 @@ export async function checkAuditRestore(file, anchor) {
       try {
         const row = JSON.parse(decoder.decode(frame));
         const { seq, timestamp, actor, action, details, prev_hash, hash } = row;
-        if (seq !== entries || prev_hash !== previous || typeof timestamp !== 'string' ||
-            typeof actor !== 'string' || typeof action !== 'string') return false;
+        if (
+          seq !== entries ||
+          prev_hash !== previous ||
+          typeof timestamp !== "string" ||
+          typeof actor !== "string" ||
+          typeof action !== "string"
+        )
+          return false;
         const serialized = JSON.stringify(details);
-        const payload = [seq, timestamp, actor, action, String(serialized), prev_hash].join('|');
-        if (createHash('sha256').update(payload).digest('hex') !== hash) return false;
+        const payload = [seq, timestamp, actor, action, String(serialized), prev_hash].join("|");
+        if (createHash("sha256").update(payload).digest("hex") !== hash) return false;
         previous = hash;
         entries++;
         return true;
@@ -63,18 +84,26 @@ export async function checkAuditRestore(file, anchor) {
     }
 
     while (bytes < anchor.bytes) {
-      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, anchor.bytes - bytes), bytes);
-      if (bytesRead === 0) return deny('changed');
+      const { bytesRead } = await handle.read(
+        buffer,
+        0,
+        Math.min(buffer.length, anchor.bytes - bytes),
+        bytes,
+      );
+      if (bytesRead === 0) return deny("changed");
       bytes += bytesRead;
       const block = buffer.subarray(0, bytesRead);
       last = block.at(-1);
       hash.update(block);
       if (broken) continue;
-      let start = 0, end;
+      let start = 0,
+        end;
       while ((end = block.indexOf(10, start)) !== -1) {
         const part = block.subarray(start, end);
-        if (pending + part.length > maxFrame ||
-            !accept(pending ? Buffer.concat([...fragments, part], pending + part.length) : part)) {
+        if (
+          pending + part.length > maxFrame ||
+          !accept(pending ? Buffer.concat([...fragments, part], pending + part.length) : part)
+        ) {
           broken = true;
           break;
         }
@@ -90,14 +119,17 @@ export async function checkAuditRestore(file, anchor) {
       }
       if (broken) fragments = [];
     }
-    if (bytes !== anchor.bytes || hash.digest('hex') !== anchor.sha256) return deny('mismatch');
-    if (!same(before, await handle.stat({ bigint: true })) ||
-        !same(before, await lstat(file, { bigint: true }))) return deny('changed');
-    if (bytes !== 0 && last !== 10) return deny('frame');
+    if (bytes !== anchor.bytes || hash.digest("hex") !== anchor.sha256) return deny("mismatch");
+    if (
+      !same(before, await handle.stat({ bigint: true })) ||
+      !same(before, await lstat(file, { bigint: true }))
+    )
+      return deny("changed");
+    if (bytes !== 0 && last !== 10) return deny("frame");
 
-    return broken ? deny('chain') : { ok: true, bytes, entries };
+    return broken ? deny("chain") : { ok: true, bytes, entries };
   } catch {
-    return deny('unreadable');
+    return deny("unreadable");
   } finally {
     await handle?.close();
   }
@@ -105,9 +137,16 @@ export async function checkAuditRestore(file, anchor) {
 
 if (import.meta.main) {
   const [flag, file, bytes, sha256, ...extra] = process.argv.slice(2);
-  if (flag !== '--offline-copy' || !file || !/^(0|[1-9]\d*)$/.test(bytes || '') || extra.length ||
-      !path.isAbsolute(file)) {
-    console.error('Usage: bun scripts/ops/audit-restore-preflight.mjs --offline-copy /absolute/audit.log BYTES SHA256');
+  if (
+    flag !== "--offline-copy" ||
+    !file ||
+    !/^(0|[1-9]\d*)$/.test(bytes || "") ||
+    extra.length ||
+    !path.isAbsolute(file)
+  ) {
+    console.error(
+      "Usage: bun scripts/ops/audit-restore-preflight.mjs --offline-copy /absolute/audit.log BYTES SHA256",
+    );
     process.exitCode = 2;
   } else {
     const result = await checkAuditRestore(file, { bytes: Number(bytes), sha256 });
