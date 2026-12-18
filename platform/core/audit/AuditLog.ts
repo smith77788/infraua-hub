@@ -34,7 +34,8 @@ function computeHash(entry: Omit<AuditEntry, 'hash'>): string {
  * its size at the one moment - process start - when the memory is least
  * available.
  */
-function forEachLine(filePath: string, onLine: (line: string, offset: number) => void): number {
+function forEachLine(filePath: string, onLine: (line: string, offset: number) => void):
+  { size: number; terminated: boolean } {
   const fd = fs.openSync(filePath, 'r');
   try {
     const size = fs.fstatSync(fd).size;
@@ -66,7 +67,7 @@ function forEachLine(filePath: string, onLine: (line: string, offset: number) =>
       const line = leftover.toString('utf-8');
       if (line.trim().length > 0) onLine(line, offset);
     }
-    return size;
+    return { size, terminated: leftover.length === 0 };
   } finally {
     fs.closeSync(fd);
   }
@@ -120,6 +121,7 @@ export class AuditLog {
   private lastHash = GENESIS_HASH;
   private fileSize = 0;
   private appendNeedsTailCheck = false;
+  private openedWithUnterminatedTail = false;
 
   constructor(private readonly filePath: string) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -158,7 +160,11 @@ export class AuditLog {
    * start - when the memory is least available and the delay is most visible.
    */
   private rebuildIndex(): void {
-    this.fileSize = forEachLine(this.filePath, (line, offset) => this.indexLine(line, offset));
+    const { size, terminated } = forEachLine(this.filePath, (line, offset) => this.indexLine(line, offset));
+    this.fileSize = size;
+    // A crash can persist the complete JSON object without its final delimiter.
+    // It is readable, but the writer must not concatenate the next line to it.
+    this.openedWithUnterminatedTail = !terminated;
   }
 
   private indexLine(line: string, offset: number): void {
@@ -225,6 +231,9 @@ export class AuditLog {
   }
 
   append(actor: string, action: string, details: unknown): AuditEntry {
+    if (this.openedWithUnterminatedTail) {
+      throw new Error('Audit log missing final newline; reopen after recovery');
+    }
     if (this.appendNeedsTailCheck && !this.matchesIndexedTail()) {
       throw new Error('Audit log changed after an append failure');
     }

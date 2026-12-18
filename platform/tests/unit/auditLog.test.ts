@@ -26,6 +26,46 @@ describe('AuditLog', () => {
     expect(log.all()).toHaveLength(2);
   });
 
+  it('reads an unframed final record after reopen but does not append to it', () => {
+    const log = new AuditLog(filePath);
+    log.append('fixture', 'start', { name: 'Україна' });
+    const committed = log.append('fixture', 'check', { name: 'перевірка' });
+    const intact = fs.readFileSync(filePath);
+    expect(intact.at(-1)).toBe(10);
+    const unframed = intact.subarray(0, -1);
+    fs.writeFileSync(filePath, unframed);
+
+    const reopened = new AuditLog(filePath);
+    expect(reopened.size()).toBe(2);
+    expect(reopened.page({ limit: 1 }).entries).toEqual([committed]);
+    expect(() => reopened.append('fixture', 'next', {})).toThrow('missing final newline');
+    expect(reopened.size()).toBe(2);
+    expect(fs.readFileSync(filePath)).toEqual(unframed);
+
+    fs.writeFileSync(filePath, intact); // Restore the known synthetic snapshot, then reopen.
+    const recovered = new AuditLog(filePath);
+    expect(recovered.append('fixture', 'next', {}).seq).toBe(2);
+    expect(recovered.verify()).toEqual({ valid: true, brokenAtSeq: null });
+  });
+
+  it('does not append to startup whitespace without a physical delimiter', () => {
+    const log = new AuditLog(filePath);
+    log.append('fixture', 'start', {});
+    const observed = Buffer.concat([fs.readFileSync(filePath), Buffer.from(' ')]);
+    fs.writeFileSync(filePath, observed);
+    const reopened = new AuditLog(filePath);
+    expect(reopened.size()).toBe(1);
+    expect(() => reopened.append('fixture', 'next', {})).toThrow('missing final newline');
+    expect(fs.readFileSync(filePath)).toEqual(observed);
+  });
+
+  it('can append to an existing empty journal', () => {
+    fs.writeFileSync(filePath, '');
+    const log = new AuditLog(filePath);
+    expect(log.append('fixture', 'first', {}).seq).toBe(0);
+    expect(log.verify()).toEqual({ valid: true, brokenAtSeq: null });
+  });
+
   it('publishes no index entry after an append that the filesystem refused', () => {
     const log = new AuditLog(filePath);
     const first = log.append('fixture', 'read_access', { id: 1 });
