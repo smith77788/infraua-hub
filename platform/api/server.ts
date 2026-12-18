@@ -1706,7 +1706,16 @@ app.get('/api/platform/audit', (req, res) => {
   } catch {
     return unavailable(null);
   }
-  res.json({ ...page, verification });
+  try {
+    res.json({ ...page, verification });
+  } catch (error) {
+    if (res.headersSent) throw error;
+    // auditReads appends the receipt before sending the page. An error is not
+    // proof that nothing reached storage, so do not retry or return entries.
+    res.status(503).type('application/json').send(
+      JSON.stringify({ error: 'Audit read receipt could not be confirmed' }),
+    );
+  }
 });
 
 /**
