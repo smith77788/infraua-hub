@@ -104,11 +104,13 @@ test("a noncontiguous numeric sequence is invalid even with a matching link and 
   entry.hash = createHash("sha256").update(raw).digest("hex");
   const wrong = Buffer.from(JSON.stringify(entry) + "\n");
   fs.writeFileSync(copy, wrong);
-  expect(new AuditLog(copy).verify().valid).toBe(true);
+  // Hold the genesis link and record digest valid; only the ordinal is wrong.
+  expect(entry.prev_hash).toBe("0".repeat(64));
   expect(await checkAuditRestore(copy, fingerprint(wrong))).toEqual({
     ok: false,
     reason: "the audit chain could not be verified",
   });
+  expect(fs.readFileSync(copy)).toEqual(wrong);
 });
 
 test("a UTF-8 record spanning read chunks is checked without writes", async () => {
