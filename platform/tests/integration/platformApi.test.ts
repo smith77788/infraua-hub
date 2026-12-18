@@ -251,6 +251,37 @@ describe('platform API: reads are filtered to the caller', () => {
 });
 
 describe('platform API: audit', () => {
+  it('fails closed without appending a read receipt when the indexed tail is truncated', async () => {
+    const key = KEYS.internal;
+    await call('GET', '/api/platform/session', { key });
+    await call('GET', '/api/platform/session', { key });
+    const file = path.join(dataDir, 'audit.log');
+    const saved = fs.readFileSync(file);
+    const cut = saved.lastIndexOf(10, saved.length - 2);
+    expect(cut).toBeGreaterThan(0);
+    const prefix = saved.subarray(0, cut + 1);
+    try {
+      fs.writeFileSync(file, prefix);
+      const response = await fetch(`${baseUrl}/api/platform/audit?limit=1`, {
+        headers: { Authorization: `Bearer ${key}` },
+      });
+      expect(response.status).toBe(503);
+      const body = await response.json();
+      expect(body).toEqual({
+        error: 'Audit journal could not be verified',
+        verification: { valid: false, brokenAtSeq: expect.any(Number) },
+      });
+      expect(fs.readFileSync(file)).toEqual(prefix);
+    } finally {
+      fs.writeFileSync(file, saved);
+    }
+    const healthy = await call('GET', '/api/platform/audit?limit=1', { key });
+    expect(healthy.status).toBe(200);
+    expect(healthy.body.verification.valid).toBe(true);
+    expect(healthy.body.entries).toHaveLength(1);
+    expect(fs.readFileSync(file).length).toBeGreaterThan(saved.length);
+  });
+
   it('records the activity above in a chain that still verifies', async () => {
     const res = await call('GET', '/api/platform/audit', { key: KEYS.internal });
     expect(res.status).toBe(200);

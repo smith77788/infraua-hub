@@ -1679,17 +1679,44 @@ app.post('/api/platform/cases/:id/pin', (req, res) => {
  * everywhere after it.
  */
 app.get('/api/platform/audit', (req, res) => {
-  const num = (value: unknown): number | undefined => {
-    const parsed = Number(value);
-    return typeof value === 'string' && value !== '' && Number.isFinite(parsed) ? parsed : undefined;
+  const unavailable = (brokenAtSeq: number | null) => {
+    // Do not append a read receipt to a journal that failed verification.
+    // This response includes no audit data; successful reads still use res.json.
+    res.status(503).type('application/json').send(JSON.stringify({
+      error: 'Audit journal could not be verified',
+      verification: { valid: false, brokenAtSeq },
+    }));
   };
-  const page = audit.page({
-    limit: num(req.query.limit),
-    before: num(req.query.before),
-    actor: typeof req.query.actor === 'string' ? req.query.actor : undefined,
-    action: typeof req.query.action === 'string' ? req.query.action : undefined,
-  });
-  res.json({ ...page, verification: audit.verify() });
+  const num = (value: unknown): number | undefined => {
+    if (typeof value !== 'string' || value === '') return undefined;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  };
+  // The response must come from the same read that checked the hash chain.
+  // A healthy verification of one open file cannot validate a later reopen.
+  let snapshot: ReturnType<AuditLog['verifiedPage']>;
+  try {
+    snapshot = audit.verifiedPage({
+      limit: num(req.query.limit),
+      before: num(req.query.before),
+      actor: typeof req.query.actor === 'string' ? req.query.actor : undefined,
+      action: typeof req.query.action === 'string' ? req.query.action : undefined,
+    });
+  } catch {
+    return unavailable(null);
+  }
+  const { page, verification } = snapshot;
+  if (!page) return unavailable(verification.brokenAtSeq);
+  try {
+    res.json({ ...page, verification });
+  } catch (error) {
+    if (res.headersSent) throw error;
+    // auditReads appends the receipt before sending the page. An error is not
+    // proof that nothing reached storage, so do not retry or return entries.
+    res.status(503).type('application/json').send(
+      JSON.stringify({ error: 'Audit read receipt could not be confirmed' }),
+    );
+  }
 });
 
 /**

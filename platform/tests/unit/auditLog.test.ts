@@ -26,6 +26,29 @@ describe('AuditLog', () => {
     expect(log.all()).toHaveLength(2);
   });
 
+  it('rejects a valid prefix when an open journal loses its committed suffix', () => {
+    const log = new AuditLog(filePath);
+    log.append('fixture', 'first', {});
+    const prefix = fs.readFileSync(filePath);
+    log.append('fixture', 'second', {});
+    fs.writeFileSync(filePath, prefix);
+    expect(log.verify()).toEqual({ valid: false, brokenAtSeq: 1 });
+    expect(log.size()).toBe(2);
+    expect(fs.readFileSync(filePath)).toEqual(prefix);
+    // A restart has no old in-memory count; the separate backup anchor checks that case.
+    expect(new AuditLog(filePath).verify()).toEqual({ valid: true, brokenAtSeq: null });
+  });
+
+  it('reports a damaged committed frame instead of throwing a parse error', () => {
+    const log = new AuditLog(filePath);
+    log.append('fixture', 'first', {});
+    log.append('fixture', 'second', {});
+    fs.appendFileSync(filePath, 'incomplete synthetic record\n');
+    const damaged = fs.readFileSync(filePath);
+    expect(log.verify()).toEqual({ valid: false, brokenAtSeq: 2 });
+    expect(fs.readFileSync(filePath)).toEqual(damaged);
+  });
+
   it('detects tampering with a past entry', () => {
     const log = new AuditLog(filePath);
     log.append('actor1', 'action1', { a: 1 });

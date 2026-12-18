@@ -12,6 +12,10 @@ export interface AuditEntry {
   hash: string;
 }
 
+type PageOptions = { limit?: number; before?: number; actor?: string; action?: string };
+type AuditVerification = { valid: boolean; brokenAtSeq: number | null };
+type AuditPage = { entries: AuditEntry[]; total: number; matched: number; nextBefore: number | null };
+
 const GENESIS_HASH = '0'.repeat(64);
 
 function computeHash(entry: Omit<AuditEntry, 'hash'>): string {
@@ -34,7 +38,11 @@ function computeHash(entry: Omit<AuditEntry, 'hash'>): string {
  * its size at the one moment - process start - when the memory is least
  * available.
  */
-function forEachLine(filePath: string, onLine: (line: string, offset: number) => void): number {
+function forEachLine(
+  filePath: string,
+  onLine: (line: string, offset: number) => void,
+  requireFinalDelimiter = false,
+): number {
   const fd = fs.openSync(filePath, 'r');
   try {
     const size = fs.fstatSync(fd).size;
@@ -62,6 +70,9 @@ function forEachLine(filePath: string, onLine: (line: string, offset: number) =>
       buffer = leftover;
     }
 
+    if (requireFinalDelimiter && (position !== size || leftover.length > 0)) {
+      throw new Error('Audit journal is not completely framed');
+    }
     if (leftover.length > 0) {
       const line = leftover.toString('utf-8');
       if (line.trim().length > 0) onLine(line, offset);
@@ -247,9 +258,28 @@ export class AuditLog {
    * surveillance tool that lies by omission. That is why the index carries
    * actor and action: filtering has to work without reading the file.
    */
-  page(
-    options: { limit?: number; before?: number; actor?: string; action?: string } = {},
-  ): { entries: AuditEntry[]; total: number; matched: number; nextBefore: number | null } {
+  page(options: PageOptions = {}): AuditPage {
+    const { indexes, ...meta } = this.selectPage(options);
+    return { ...meta, entries: this.readMany(indexes) };
+  }
+
+  /** Keep page contents on the same descriptor and hash pass as verification. */
+  verifiedPage(options: PageOptions = {}):
+    { verification: AuditVerification; page: AuditPage | null } {
+    const { indexes, ...meta } = this.selectPage(options);
+    const wanted = new Set(indexes);
+    const entries: AuditEntry[] = [];
+    const verification = this.verifyJournal(true, (entry) => {
+      if (wanted.has(entry.seq)) entries.push(entry);
+    });
+    if (!verification.valid) return { verification, page: null };
+    if (entries.length !== indexes.length) {
+      return { verification: { valid: false, brokenAtSeq: null }, page: null };
+    }
+    return { verification, page: { ...meta, entries: entries.reverse() } };
+  }
+
+  private selectPage(options: PageOptions): Omit<AuditPage, "entries"> & { indexes: number[] } {
     const limit = Math.max(1, Math.min(1000, options.limit ?? 200));
     const actorId = options.actor !== undefined ? this.actorIndex.get(options.actor) : undefined;
     const actionId = options.action !== undefined ? this.actionIndex.get(options.action) : undefined;
@@ -257,7 +287,7 @@ export class AuditLog {
     // A filter naming something that never appeared matches nothing, which is
     // a different answer from "no filter".
     if ((options.actor !== undefined && actorId === undefined) || (options.action !== undefined && actionId === undefined)) {
-      return { entries: [], total: this.count, matched: 0, nextBefore: null };
+      return { indexes: [], total: this.count, matched: 0, nextBefore: null };
     }
 
     const matching: number[] = [];
@@ -269,11 +299,10 @@ export class AuditLog {
     }
 
     const pageIndexes = matching.slice(Math.max(0, matching.length - limit)).reverse();
-    const entries = this.readMany(pageIndexes);
     const oldest = pageIndexes[pageIndexes.length - 1];
     const nextBefore = oldest !== undefined && matching.length > pageIndexes.length ? oldest : null;
 
-    return { entries, total: this.count, matched: matching.length, nextBefore };
+    return { indexes: pageIndexes, total: this.count, matched: matching.length, nextBefore };
   }
 
   /**
@@ -283,23 +312,51 @@ export class AuditLog {
    * most likely to be run against the largest log, and the one that must not
    * be the reason somebody stops running it.
    */
-  verify(): { valid: boolean; brokenAtSeq: number | null } {
-    if (this.count === 0) return { valid: true, brokenAtSeq: null };
+  verify({ requireFinalDelimiter = false }: { requireFinalDelimiter?: boolean } = {}): AuditVerification {
+    return this.verifyJournal(requireFinalDelimiter);
+  }
+
+  private verifyJournal(requireFinalDelimiter: boolean, onEntry?: (entry: AuditEntry) => void): AuditVerification {
+    if (!requireFinalDelimiter && this.count === 0 && !fs.existsSync(this.filePath)) {
+      return { valid: true, brokenAtSeq: null };
+    }
 
     let prevHash = GENESIS_HASH;
+    let expectedSeq = 0;
     let brokenAtSeq: number | null = null;
-
-    forEachLine(this.filePath, (line) => {
-      if (brokenAtSeq !== null) return;
-      const entry = JSON.parse(line) as AuditEntry;
-      const { hash, ...rest } = entry;
-      if (rest.prev_hash !== prevHash || computeHash(rest) !== hash) {
-        brokenAtSeq = entry.seq;
-        return;
+    let readSize: number;
+    try {
+      const size = forEachLine(this.filePath, (line) => {
+        if (brokenAtSeq !== null) return;
+        try {
+          const entry = JSON.parse(line) as AuditEntry;
+          const { hash, ...rest } = entry;
+          if (rest.seq !== expectedSeq || rest.prev_hash !== prevHash || computeHash(rest) !== hash) {
+            brokenAtSeq = expectedSeq;
+            return;
+          }
+          onEntry?.(entry);
+          expectedSeq++;
+          prevHash = hash;
+        } catch {
+          brokenAtSeq = expectedSeq;
+        }
+      }, requireFinalDelimiter);
+      readSize = size;
+    } catch (error) {
+      if (requireFinalDelimiter && this.count === 0 && this.fileSize === 0 &&
+          (error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { valid: true, brokenAtSeq: null };
       }
-      prevHash = hash;
-    });
-
-    return { valid: brokenAtSeq === null, brokenAtSeq };
+      return { valid: false, brokenAtSeq: null };
+    }
+    if (brokenAtSeq !== null) return { valid: false, brokenAtSeq };
+    if (expectedSeq !== this.count) {
+      return { valid: false, brokenAtSeq: Math.min(expectedSeq, this.count) };
+    }
+    if (prevHash !== this.lastHash || (requireFinalDelimiter && readSize !== this.fileSize)) {
+      return { valid: false, brokenAtSeq: null };
+    }
+    return { valid: true, brokenAtSeq: null };
   }
 }
