@@ -54,6 +54,10 @@ jobs:
       - name: Platform build
         run: bun run platform:build
 
+      # The same command the agents' Stop hook runs, so scripts/check.sh can't drift from CI.
+      - name: scripts/check.sh
+        run: bash scripts/check.sh
+
   # The air-radar backend is Python with its own tests, and nothing was running
   # them. Kept as a separate job so a failure there is attributable and does not
   # mask a frontend failure.

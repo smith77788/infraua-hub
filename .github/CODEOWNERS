@@ -1,0 +1,12 @@
+# Файли, що вирішують, що вважається пройденим, і найризиковіші шляхи.
+/.github/                 @smith77788
+/.claude/                 @smith77788
+/scripts/check.sh         @smith77788
+/AGENTS.md                @smith77788
+/CLAUDE.md                @smith77788
+/REVIEW.md                @smith77788
+/Dockerfile.platform      @smith77788
+/package.json             @smith77788
+/platform/api/            @smith77788
+/platform/config/         @smith77788
+/src/lib/claim.ts         @smith77788
