@@ -21,7 +21,8 @@ function deny(code) {
 const same = (a, b) =>
   a.isFile() &&
   b.isFile() &&
-  a.nlink === 1n && b.nlink === 1n &&
+  a.nlink === 1n &&
+  b.nlink === 1n &&
   a.dev === b.dev &&
   a.ino === b.ino &&
   a.size === b.size &&
