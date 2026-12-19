@@ -155,3 +155,15 @@ test("CLI emits only metadata or fixed reasons, exits nonzero and leaves bytes u
   expect(refused.stderr.toString()).toBe("");
   expect(fs.readFileSync(copy)).toEqual(before);
 });
+
+test("rejects a hard-linked backup alias and preserves the original", async () => {
+  fs.unlinkSync(copy);
+  fs.linkSync(source, copy);
+  expect(fs.statSync(copy).ino).toBe(fs.statSync(source).ino);
+  expect(await checkAuditRestore(copy, expected)).toEqual({
+    ok: false,
+    reason: "snapshot must be a separate copy, not a hard link",
+  });
+  expect(fs.readFileSync(source)).toEqual(content);
+  expect(fs.readFileSync(copy)).toEqual(content);
+});

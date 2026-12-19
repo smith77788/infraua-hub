@@ -6,6 +6,7 @@ import path from "node:path";
 const reasons = {
   anchor: "missing or invalid trusted snapshot anchor",
   regular: "snapshot must be a regular file, not a link",
+  isolated: "snapshot must be a separate copy, not a hard link",
   changed: "snapshot moved or changed during verification",
   mismatch: "snapshot differs from the trusted anchor",
   frame: "snapshot is missing its final record delimiter",
@@ -20,6 +21,7 @@ function deny(code) {
 const same = (a, b) =>
   a.isFile() &&
   b.isFile() &&
+  a.nlink === 1n && b.nlink === 1n &&
   a.dev === b.dev &&
   a.ino === b.ino &&
   a.size === b.size &&
@@ -41,6 +43,7 @@ export async function checkAuditRestore(file, anchor) {
   try {
     const entry = await lstat(file, { bigint: true });
     if (!entry.isFile()) return deny("regular");
+    if (entry.nlink !== 1n) return deny("isolated");
     handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const before = await handle.stat({ bigint: true });
     if (!same(entry, before)) return deny("changed");
