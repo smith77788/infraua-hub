@@ -32,6 +32,16 @@ const same = (a, b) =>
 /** Offline verification only: the expected values must come from a separately
  * protected checkpoint created at backup time, never from the candidate copy. */
 export async function checkAuditRestore(file, anchor) {
+  try {
+    return await verifySnapshot(file, anchor);
+  } catch {
+    // Descriptor close can reject from the inner finally after verification.
+    // A failed cleanup is not a confirmed preflight, and errors stay private.
+    return deny("unreadable");
+  }
+}
+
+async function verifySnapshot(file, anchor) {
   if (
     !Number.isSafeInteger(anchor?.bytes) ||
     anchor.bytes < 0 ||
