@@ -36,14 +36,19 @@ export interface PurposePolicyConfig {
   };
 }
 
-export interface PurposeDecision {
-  allowed: boolean;
-  /** The purpose to record. Null when none was declared and none was required. */
-  purpose: string | null;
-  reason?: string;
-  /** 400 for an undeclared purpose, 403 for one this principal may not assert. */
-  status?: 400 | 403;
-}
+export type PurposeDecision =
+  | { allowed: true; purpose: string | null; reason?: never; status?: never }
+  | {
+      allowed: false;
+      purpose: null;
+      // Human-facing error only. It can include text from the request.
+      reason: string;
+      status: 400 | 403;
+      refusal: {
+        reason: 'purpose_required' | 'unknown_purpose' | 'purpose_not_issued';
+        declaredPurpose: string | null;
+      };
+    };
 
 export class PurposePolicy {
   private readonly declared: Map<string, string>;
@@ -85,6 +90,7 @@ export class PurposePolicy {
           allowed: false,
           purpose: null,
           status: 403,
+          refusal: { reason: 'purpose_required', declaredPurpose: null },
           reason: `This key must declare a purpose (X-Access-Purpose). Issued for: ${principalPurposes.join(', ')}.`,
         };
       }
@@ -93,6 +99,7 @@ export class PurposePolicy {
           allowed: false,
           purpose: null,
           status: 403,
+          refusal: { reason: 'purpose_required', declaredPurpose: null },
           reason: 'This deployment requires every request to declare a purpose (X-Access-Purpose).',
         };
       }
@@ -106,6 +113,7 @@ export class PurposePolicy {
         allowed: false,
         purpose: null,
         status: 400,
+        refusal: { reason: 'unknown_purpose', declaredPurpose: null },
         reason: `Unknown purpose "${purpose}". Declared purposes: ${Array.from(this.declared.keys()).join(', ') || 'none'}.`,
       };
     }
@@ -115,6 +123,7 @@ export class PurposePolicy {
         allowed: false,
         purpose: null,
         status: 403,
+        refusal: { reason: 'purpose_not_issued', declaredPurpose: purpose },
         reason: `This key was not issued for "${purpose}". Issued for: ${principalPurposes.join(', ')}.`,
       };
     }

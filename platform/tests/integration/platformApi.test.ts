@@ -993,6 +993,25 @@ describe('platform API: purpose of access', () => {
     expect(mine.details.route).toBe('/api/platform/graph');
   });
 
+  it('omits unknown purpose text and concrete paths from refused-access audit records', async () => {
+    const pathMarker = 'fixture-private-case-id';
+    const purposeMarker = 'fixture-private-header';
+    const response = await call('GET', `/api/platform/cases/${pathMarker}/findings?q=fixture-private-query`, {
+      key: KEYS.restoration,
+      purpose: purposeMarker,
+    });
+    expect(response.status).toBe(400);
+
+    const trail = await call('GET', '/api/platform/audit', { key: KEYS.internal, purpose: 'audit-review' });
+    const entries = trail.body.entries.filter((e: any) => e.actor === 'dispatcher' && e.action === 'access_refused');
+    const recorded = JSON.stringify(entries);
+    for (const marker of [pathMarker, purposeMarker, 'fixture-private-query']) {
+      expect(recorded).not.toContain(marker);
+    }
+    expect(entries.some((e: any) => e.details.reason === 'unknown_purpose' &&
+      e.details.route === '/api/platform/[unresolved]' && e.details.declaredPurpose === null)).toBe(true);
+  });
+
   it('records a refusal too, so reaching outside a remit is visible', async () => {
     await call('GET', '/api/platform/graph', { key: KEYS.restoration, purpose: 'audit-review' });
     const trail = await call('GET', '/api/platform/audit', { key: KEYS.internal, purpose: 'audit-review' });
