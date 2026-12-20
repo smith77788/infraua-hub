@@ -1,6 +1,7 @@
 import "./lib/error-capture";
 
 import { consumeLastCapturedError } from "./lib/error-capture";
+import { reconcileInfraLayersWrite } from "./lib/infra-switch-receipt";
 import { mainMenuKeyboard, parseMenuAction } from "./lib/bot-menu";
 import { baseReport, probe, type SourceProbe } from "./lib/health";
 import { courseIsObserved, EMPTY_QUALITY } from "./lib/threat-quality";
@@ -5661,7 +5662,13 @@ async function adminCommand(
       method: "PUT",
       body: JSON.stringify({ enabled: wanted, reason: `Telegram: ${parsed.chatId}` }),
     });
-    if (!res.ok) return { text: `Платформа відхилила зміну: ${res.status}` };
+    if (!res.ok) {
+      return (
+        (await reconcileInfraLayersWrite(res)) ?? {
+          text: `Платформа відхилила зміну: ${res.status}`,
+        }
+      );
+    }
     // Кеш консолі тримає відповідь до півхвилини; скидаємо, щоб оберт ручки
     // було видно одразу, а не «десь за хвилину».
     const { forgetInfraLayersCache } = await import("./lib/infra-gate");
@@ -5821,7 +5828,19 @@ async function handleAdminPress(
       body: JSON.stringify({ enabled, reason: `Telegram: кнопка (${press.userId})` }),
     });
     if (!res.ok) {
-      await telegramAnswerCallback(token, press.callbackId, `Платформа відхилила: ${res.status}`);
+      const receipt = await reconcileInfraLayersWrite(res);
+      if (receipt) {
+        await telegramAnswerCallback(token, press.callbackId, "Аудит не підтверджено");
+        await telegramEditMessage(
+          token,
+          press.chatId,
+          press.messageId,
+          receipt.text,
+          receipt.keyboard,
+        );
+      } else {
+        await telegramAnswerCallback(token, press.callbackId, `Платформа відхилила: ${res.status}`);
+      }
       return;
     }
     const state = res.body as LayersState;
