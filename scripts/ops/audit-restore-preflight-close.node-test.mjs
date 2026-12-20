@@ -11,8 +11,14 @@ import { checkAuditRestore } from "./audit-restore-preflight.mjs";
 
 const source = await fs.readFile(new URL("./audit-restore-preflight.mjs", import.meta.url), "utf8");
 const hash = (value) => createHash("sha256").update(value).digest("hex");
-const row = { seq: 0, timestamp: "2026-12-20T00:00:00.000Z", actor: "fixture",
-  action: "restore-check", details: {}, prev_hash: "0".repeat(64) };
+const row = {
+  seq: 0,
+  timestamp: "2026-12-20T00:00:00.000Z",
+  actor: "fixture",
+  action: "restore-check",
+  details: {},
+  prev_hash: "0".repeat(64),
+};
 row.hash = hash([row.seq, row.timestamp, row.actor, row.action, "{}", row.prev_hash].join("|"));
 const data = JSON.stringify(row) + "\n";
 const anchor = { bytes: Buffer.byteLength(data), sha256: hash(data) };
@@ -58,9 +64,13 @@ async function withFailingClose(filename, readFails) {
   await mod.link(async (specifier) => {
     const exports = deps[specifier];
     assert.ok(exports);
-    return new SyntheticModule(Object.keys(exports), function () {
-      for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
-    }, { context });
+    return new SyntheticModule(
+      Object.keys(exports),
+      function () {
+        for (const [name, value] of Object.entries(exports)) this.setExport(name, value);
+      },
+      { context },
+    );
   });
   await mod.evaluate();
   const result = await mod.namespace.checkAuditRestore(filename, anchor);
@@ -70,16 +80,25 @@ async function withFailingClose(filename, readFails) {
 }
 
 for (const readFails of [false, true]) {
-  test(readFails ? "read and close failure deny safely" : "close failure denies after a successful read", async (t) => {
-    const filename = await fixture(t);
-    const result = await withFailingClose(filename, readFails);
-    assert.deepEqual(result, { ok: false, reason: "the snapshot could not be read" });
-    assert.equal(await fs.readFile(filename, "utf8"), data);
-  });
+  test(
+    readFails
+      ? "read and close failure deny safely"
+      : "close failure denies after a successful read",
+    async (t) => {
+      const filename = await fixture(t);
+      const result = await withFailingClose(filename, readFails);
+      assert.deepEqual(result, { ok: false, reason: "the snapshot could not be read" });
+      assert.equal(await fs.readFile(filename, "utf8"), data);
+    },
+  );
 }
 
 test("normal verification returns one entry without writing", async (t) => {
   const filename = await fixture(t);
-  assert.deepEqual(await checkAuditRestore(filename, anchor), { ok: true, bytes: anchor.bytes, entries: 1 });
+  assert.deepEqual(await checkAuditRestore(filename, anchor), {
+    ok: true,
+    bytes: anchor.bytes,
+    entries: 1,
+  });
   assert.equal(await fs.readFile(filename, "utf8"), data);
 });
