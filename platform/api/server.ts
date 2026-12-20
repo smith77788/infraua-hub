@@ -21,7 +21,7 @@ import { SourceRegistry } from '../core/ingestion/declarative/SourceRegistry';
 import { DeclarativeConnector } from '../core/ingestion/declarative/DeclarativeConnector';
 import { ManifestError } from '../core/ingestion/declarative/SourceManifest';
 import { SourceFetcher, fetchPolicyFromFile } from '../core/ingestion/declarative/SourceFetcher';
-import { INFRA_DISABLED_REASON, INFRA_LAYERS_FLAG, InfraLayersStore } from '../core/ingestion/InfraLayers';
+import { INFRA_DISABLED_REASON, INFRA_LAYERS_FLAG, InfraLayersAuditUnconfirmed, InfraLayersStore } from '../core/ingestion/InfraLayers';
 import { parseCsv } from '../core/ingestion/csv';
 import { InvestigatorAgent } from '../agents/analyst/InvestigatorAgent';
 import { ClearanceLevel, clearanceAtLeast, parseClearance } from '../core/security/Clearance';
@@ -1188,7 +1188,17 @@ app.put('/api/platform/settings/infra-layers', (req, res) => {
     return res.status(403).json({ error: 'changing the infrastructure switch requires SECRET clearance' });
   }
 
-  infraLayers.set(enabled, req.principal!.id, typeof reason === 'string' ? reason : undefined);
+  try {
+    infraLayers.set(enabled, req.principal!.id, typeof reason === 'string' ? reason : undefined);
+  } catch (error) {
+    if (!(error instanceof InfraLayersAuditUnconfirmed)) throw error;
+    return res.status(409).json({
+      code: 'infra_layers_audit_unconfirmed',
+      stateWriteCompleted: true,
+      auditConfirmation: 'unknown',
+      retryable: false,
+    });
+  }
   const now = infraLayers.explain();
   // Увімкнути можна лише те, що дозволило розгортання. Кажемо про це прямо:
   // ручка в положенні «увімк» при закритому дозволі виглядала б як поломка.

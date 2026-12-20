@@ -1585,3 +1585,36 @@ describe('platform API: where the picture came from', () => {
     expect(res.status).toBe(404);
   });
 });
+
+describe('platform API: switch write confirmation', () => {
+  it('reports a written state separately from an unconfirmed audit receipt', async () => {
+    const { AuditLog } = await import('../../core/audit/AuditLog');
+    const append = AuditLog.prototype.append;
+    let rejectedAudit = 0;
+    AuditLog.prototype.append = function (actor, action, details) {
+      if (action === 'infra_layers_off') {
+        rejectedAudit += 1;
+        throw new Error('synthetic disk failure');
+      }
+      return append.call(this, actor, action, details);
+    };
+    try {
+      const reply = await call('PUT', '/api/platform/settings/infra-layers', {
+        key: KEYS.secret,
+        body: { enabled: false },
+      });
+      expect(reply.status).toBe(409);
+      expect(reply.body).toEqual({
+        code: 'infra_layers_audit_unconfirmed',
+        stateWriteCompleted: true,
+        auditConfirmation: 'unknown',
+        retryable: false,
+      });
+      expect(rejectedAudit).toBe(1);
+      expect((await call('GET', '/api/platform/settings/infra-layers', { key: KEYS.secret }))
+        .body.switchedOn).toBe(false);
+    } finally {
+      AuditLog.prototype.append = append;
+    }
+  });
+});

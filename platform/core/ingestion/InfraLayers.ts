@@ -31,6 +31,13 @@ import { AuditLog } from '../audit/AuditLog';
 
 export const INFRA_LAYERS_FLAG = 'INFRA_LAYERS';
 
+/** The state write returned successfully; only the audit receipt is unknown. */
+export class InfraLayersAuditUnconfirmed extends Error {
+  constructor() {
+    super('Infrastructure switch audit confirmation is unavailable');
+  }
+}
+
 /** Дозвіл розгортання. Читається на кожен виклик — див. коментар нижче. */
 export function infraLayersPermitted(): boolean {
   // Не один раз при старті: збірка йде під контейнер, який рестартує при зміні
@@ -117,11 +124,15 @@ export class InfraLayersStore {
     this.cached = next;
 
     // У ланцюг аудиту — як і кожна інша зміна, що міняє видиме назовні.
-    this.audit.append(actor, enabled ? 'infra_layers_on' : 'infra_layers_off', {
-      enabled,
-      permitted: infraLayersPermitted(),
-      reason: next.reason,
-    });
+    try {
+      this.audit.append(actor, enabled ? 'infra_layers_on' : 'infra_layers_off', {
+        enabled,
+        permitted: infraLayersPermitted(),
+        reason: next.reason,
+      });
+    } catch {
+      throw new InfraLayersAuditUnconfirmed();
+    }
     return next;
   }
 
