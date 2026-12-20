@@ -267,10 +267,9 @@ function requireApiKey(req: Request, res: Response, next: NextFunction): void {
     audit.append(principal.id, 'access_refused', {
       route: routeOf(req),
       method: req.method,
-      declaredPurpose: req.header('x-access-purpose') ?? null,
-      reason: purposeCheck.reason,
+      ...purposeCheck.refusal,
     });
-    res.status(purposeCheck.status ?? 403).json({ error: purposeCheck.reason });
+    res.status(purposeCheck.status).json({ error: purposeCheck.reason });
     return;
   }
   req.accessPurpose = purposeCheck.purpose;
@@ -291,7 +290,8 @@ function routeOf(req: Request): string {
   const base = req.baseUrl ?? '';
   const route = (req.route as { path?: string } | undefined)?.path;
   if (typeof route === 'string') return `${base}${route}`;
-  return `${base}${req.path.split('?')[0]}`;
+  // The authentication middleware can reject before Express resolves a route.
+  return `${base}/[unresolved]`;
 }
 
 /**
