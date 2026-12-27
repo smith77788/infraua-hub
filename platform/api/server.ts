@@ -46,6 +46,7 @@ import { ToolError } from '../agents/analyst/tools/Tool';
 import { builtInTools } from '../agents/analyst/tools/tools';
 import { DeterministicNarrativeAdapter } from '../agents/analyst/narrative/DeterministicNarrativeAdapter';
 import { ClaudeNarrativeAdapter } from '../agents/analyst/narrative/ClaudeNarrativeAdapter';
+import { storageRestoreReceipt } from './restoreReceipt';
 
 declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
@@ -86,6 +87,9 @@ const DATA_ROOT = process.env.PLATFORM_DATA_DIR
   ? path.resolve(process.env.PLATFORM_DATA_DIR)
   : path.join(PLATFORM_ROOT, 'workspace');
 const CONFIG_ROOT = path.join(PLATFORM_ROOT, 'config');
+// An explicit restore must be verified before any constructor creates state.
+// Public health remains liveness-only; this private startup diagnostic is not readiness.
+console.info(`Platform known-state startup receipt: ${storageRestoreReceipt(process.env)}`);
 
 const ontology = OntologyManifest.fromFile(path.join(CONFIG_ROOT, 'ontology.json'));
 const guardrails = Guardrails.fromFile(path.join(CONFIG_ROOT, 'security_policies.json'));
@@ -196,20 +200,10 @@ if (consoleBuilt) {
 }
 
 app.get('/api/platform/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    declarative_sources: loadedSources.loaded.length,
-    outbound_allowed_hosts: fetchPolicy.allowedHosts,
-    critical_infrastructure_layers: infraLayers.explain(),
-    declarative_sources_hidden: sources.hiddenCount(),
-    // A manifest that failed to load is reported rather than swallowed: a feed
-    // that silently stopped existing looks exactly like a feed with no data.
-    declarative_sources_failed: loadedSources.failed,
-    documents: vectors.size(),
-    nodes: graph.toJSON().nodes.length,
-    narrative_engine: narrativeAdapter.name,
-    standing_rules: alertEngine.listRules().filter((r) => r.enabled).length,
-  });
+  // This route is intentionally public for liveness probes. Never derive its
+  // answer from private stores, configured sources or operational settings.
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ status: 'ok' });
 });
 
 /**
