@@ -196,20 +196,10 @@ if (consoleBuilt) {
 }
 
 app.get('/api/platform/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    declarative_sources: loadedSources.loaded.length,
-    outbound_allowed_hosts: fetchPolicy.allowedHosts,
-    critical_infrastructure_layers: infraLayers.explain(),
-    declarative_sources_hidden: sources.hiddenCount(),
-    // A manifest that failed to load is reported rather than swallowed: a feed
-    // that silently stopped existing looks exactly like a feed with no data.
-    declarative_sources_failed: loadedSources.failed,
-    documents: vectors.size(),
-    nodes: graph.toJSON().nodes.length,
-    narrative_engine: narrativeAdapter.name,
-    standing_rules: alertEngine.listRules().filter((r) => r.enabled).length,
-  });
+  // This route is intentionally public for liveness probes. Never derive its
+  // answer from private stores, configured sources or operational settings.
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ status: 'ok' });
 });
 
 /**
