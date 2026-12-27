@@ -3,7 +3,7 @@ import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 import type { Express } from 'express';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from 'bun:test';
 
 /**
  * Exercises the platform over real HTTP, which is the only place several
@@ -82,7 +82,7 @@ beforeAll(async () => {
   // Imported after the env is set: the module reads all of it at load time.
   const { app } = (await import('../../api/server')) as { app: Express };
   server = await new Promise<http.Server>((resolve) => {
-    const s = app.listen(0, () => resolve(s));
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
   const address = server.address();
   if (address === null || typeof address === 'string') throw new Error('no port assigned');
@@ -104,6 +104,32 @@ describe('platform API: authentication', () => {
     const res = await call('GET', '/api/platform/health');
     expect(res.status).toBe(200);
     expect(res.body.status).toBe('ok');
+  });
+
+  it('health discloses only uncached liveness regardless of authorization', async () => {
+    for (const key of [undefined, KEYS.public, KEYS.secret, 'not-a-real-key']) {
+      const res = await call('GET', '/api/platform/health', { key });
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ status: 'ok' });
+      expect(res.headers.get('cache-control')).toBe('no-store');
+    }
+  });
+
+  it('health does not read unfiltered private store summaries', async () => {
+    const { graph, vectors, sources, alertEngine } = await import('../../api/server');
+    const calls = [
+      spyOn(graph, 'toJSON'),
+      spyOn(vectors, 'size'),
+      spyOn(sources, 'hiddenCount'),
+      spyOn(alertEngine, 'listRules'),
+    ];
+    try {
+      const res = await call('GET', '/api/platform/health');
+      expect(res.status).toBe(200);
+      for (const spy of calls) expect(spy).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of calls) spy.mockRestore();
+    }
   });
 
   it('refuses every other route without a bearer key', async () => {
