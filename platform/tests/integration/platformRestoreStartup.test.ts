@@ -12,7 +12,7 @@ const INITIAL = {
   'documents.json': '[]',
   'cases.json': '[]',
 };
-const hash = (bytes: string) => crypto.createHash('sha256').update(bytes).digest('hex');
+const hash = (bytes: string | Buffer) => crypto.createHash('sha256').update(bytes).digest('hex');
 const receipt = {
   ...Object.fromEntries(Object.entries(INITIAL).map(([name, contents]) => [name, hash(contents)])),
   'air-activity.log': null,
@@ -108,6 +108,100 @@ describe('platform known-state startup receipt', () => {
     expect(line).toBeDefined();
     expect(JSON.parse(line!.slice(7))).toEqual({status: 200, body: {status:'ok'}, cache:'no-store'});
   }
+
+  function auditLine(seq: number, prev_hash: string, details: unknown): { line: string; hash: string } {
+    const entry = {
+      seq, timestamp: '2026-01-01T00:00:00.000Z', actor: 'synthetic',
+      action: 'fixture', details, prev_hash,
+    };
+    const digest = hash(`${entry.seq}|${entry.timestamp}|${entry.actor}|${entry.action}|${JSON.stringify(entry.details)}|${entry.prev_hash}`);
+    return { line: JSON.stringify({ ...entry, hash: digest }), hash: digest };
+  }
+
+  function withAudit(bytes: Buffer | string) {
+    seed(root);
+    fs.writeFileSync(path.join(root, 'audit.log'), bytes);
+    env.PLATFORM_RESTORE_RECEIPT = JSON.stringify({ ...receipt, 'audit.log': hash(bytes) });
+  }
+
+  async function refuseAudit(bytes: Buffer | string) {
+    withAudit(bytes);
+    const result = await boot();
+    expect(result.code).not.toBe(0);
+    expect(result.stderr).toContain(REFUSED);
+    expect(result.stderr).not.toContain('PRIVATE_AUDIT_FIXTURE');
+    expect(result.stderr).not.toContain(root);
+    expect(result.stdout).not.toContain(STATUS + 'verified-at-startup');
+    expect(result.stdout).not.toContain('HEALTH=');
+    expect(fs.readdirSync(root).sort()).toEqual(Object.keys(INITIAL).sort());
+    expect(fs.readFileSync(path.join(root, 'audit.log'))).toEqual(Buffer.from(bytes));
+    for (const [name, contents] of Object.entries(INITIAL)) {
+      if (name !== 'audit.log') expect(fs.readFileSync(path.join(root, name),'utf8')).toBe(contents);
+    }
+  }
+
+  it('refuses byte-matching audit JSON missing its terminal newline', async () => {
+    await refuseAudit(auditLine(0, '0'.repeat(64), 'PRIVATE_AUDIT_FIXTURE').line);
+  });
+
+  it('refuses invalid UTF-8 even when replacement-decoded record would have a valid hash', async () => {
+    const bytes = Buffer.from(auditLine(0, '0'.repeat(64), 'PRIVATE_AUDIT_FIXTURE\ufffd').line + '\n');
+    const mark = bytes.indexOf(Buffer.from('\ufffd'));
+    expect(mark).toBeGreaterThan(0);
+    await refuseAudit(Buffer.concat([bytes.subarray(0,mark),Buffer.from([0xFF]),bytes.subarray(mark+3)]));
+  });
+
+  it('refuses an invalid UTF-8 sequence crossing the 64KiB read boundary', async () => {
+    const marker = '\ufffd';
+    const base = auditLine(0, '0'.repeat(64), marker);
+    const prefixBytes = Buffer.from(base.line).indexOf(Buffer.from(marker));
+    const bytes = Buffer.from(auditLine(0,'0'.repeat(64),'x'.repeat(65535-prefixBytes)+marker).line+'\n');
+    const mark = bytes.indexOf(Buffer.from(marker));
+    expect(mark).toBe(65535);
+    // A lead byte directly before the boundary, followed by ASCII at next read.
+    await refuseAudit(Buffer.concat([bytes.subarray(0,mark),Buffer.from([0xE2,0x41]),bytes.subarray(mark+3)]));
+  });
+
+  it.each([65535,65536,65537,2*65536+1])('keeps valid audit JSONL at byte length %d', async length => {
+    const base = auditLine(0,'0'.repeat(64),'');
+    const record = auditLine(0,'0'.repeat(64),'x'.repeat(length-Buffer.byteLength(base.line)-1));
+    const bytes = record.line+'\n';
+    expect(Buffer.byteLength(bytes)).toBe(length);
+    withAudit(bytes);
+    await healthy('verified-at-startup');
+    expect(fs.readFileSync(path.join(root,'audit.log'),'utf8')).toBe(bytes);
+  });
+
+  it('accepts valid UTF-8 split across the boundary, and a long complete record unchanged', async () => {
+    const marker = 'ї';
+    const base = auditLine(0, '0'.repeat(64), marker);
+    const prefixBytes = Buffer.from(base.line).indexOf(Buffer.from(marker));
+    const first = auditLine(0, '0'.repeat(64),
+      'x'.repeat(65535 - prefixBytes) + marker.repeat(100) + 'y'.repeat(2*65536) + '\n');
+    expect(Buffer.from(first.line).indexOf(Buffer.from(marker))).toBe(65535);
+    const second = auditLine(1, first.hash, undefined);
+    const bytes = first.line + '\n' + second.line + '\n';
+    withAudit(bytes);
+    await healthy('verified-at-startup');
+    expect(fs.readFileSync(path.join(root,'audit.log'),'utf8')).toBe(bytes);
+  });
+
+  it('preserves independently attested absent audit state', async () => {
+    seed(root);
+    fs.unlinkSync(path.join(root,'audit.log'));
+    env.PLATFORM_RESTORE_RECEIPT = JSON.stringify({...receipt,'audit.log':null});
+    await healthy('verified-at-startup');
+    expect(fs.existsSync(path.join(root,'audit.log'))).toBe(false);
+  });
+
+  it('does not change historical fresh-mode startup behavior', async () => {
+    const bytes = auditLine(0,'0'.repeat(64),'fixture').line;
+    withAudit(bytes);
+    delete env.PLATFORM_STARTUP_MODE;
+    delete env.PLATFORM_RESTORE_RECEIPT;
+    await healthy('unverified');
+    expect(fs.readFileSync(path.join(root,'audit.log'),'utf8')).toBe(bytes);
+  });
 
   it('refuses missing expected files before creating any store', async () => {
     await refused();

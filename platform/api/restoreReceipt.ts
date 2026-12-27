@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
+import { TextDecoder } from 'util';
 
 export type StorageRestoreReceipt = 'unverified' | 'verified-at-startup';
 
@@ -99,7 +100,7 @@ function verifyRestore(dataDir: string | undefined, raw: string | undefined): vo
     let total = 0n;
     const observations = new Map<string, Observation>();
     const buffer = Buffer.alloc(64 * 1024);
-    const verifyFile = (file: string, wanted: Digest) => {
+    const verifyFile = (file: string, wanted: Digest, auditFraming = false) => {
       const before = inspect(file);
       if (wanted === null) {
         if (before !== null) refuse();
@@ -112,13 +113,28 @@ function verifyRestore(dataDir: string | undefined, raw: string | undefined): vo
         const opened = fs.fstatSync(fd, { bigint: true });
         if (!sameFile(before, opened)) refuse();
         const hash = crypto.createHash('sha256');
+        // Only audit byte framing, not the JSON/hash-chain semantics. Decode
+        // incrementally and discard each chunk: never retain an entire record.
+        const framingDecoder = auditFraming ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }) : undefined;
+        let lastByte: number | undefined;
         let count = 0n;
         for (;;) {
           const read = fs.readSync(fd, buffer, 0, buffer.length, null);
           if (read === 0) break;
           count += BigInt(read);
           if (count > opened.size || total + count > MAX_BYTES) refuse();
-          hash.update(buffer.subarray(0, read));
+          const bytes = buffer.subarray(0, read);
+          hash.update(bytes);
+          if (framingDecoder) {
+            framingDecoder.decode(bytes, { stream: true });
+            lastByte = bytes[bytes.length - 1];
+          }
+        }
+        if (framingDecoder) {
+          framingDecoder.decode(); // Reject an unfinished UTF-8 sequence.
+          // A non-empty log missing the final LF would concatenate records
+          // on a later append. An independently attested empty log is valid.
+          if (lastByte !== undefined && lastByte !== 0x0a) refuse();
         }
         const after = inspect(file);
         if (count !== opened.size || hash.digest('hex') !== wanted || !after ||
@@ -130,7 +146,7 @@ function verifyRestore(dataDir: string | undefined, raw: string | undefined): vo
 
     for (const name of FILES) {
       confirmRoot();
-      verifyFile(path.join(anchor, name), expected[name] as Digest);
+      verifyFile(path.join(anchor, name), expected[name] as Digest, name === 'audit.log');
     }
 
     const checkpointsPath = path.join(anchor, CHECKPOINTS);
