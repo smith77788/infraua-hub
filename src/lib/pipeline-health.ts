@@ -52,6 +52,8 @@ export function isCodeCheck(run: CheckRun): boolean {
   return !/^deploy\b/i.test(run.name ?? "");
 }
 
+const WAITING = new Set(["queued", "in_progress", "requested", "waiting", "pending"]);
+
 /** Зведення перевірок коду на коміті. Деплой сюди не входить — див. `isCodeCheck`. */
 export function ciConclusionOf(all: readonly CheckRun[]): CiConclusion {
   const runs = all.filter(isCodeCheck);
@@ -59,9 +61,61 @@ export function ciConclusionOf(all: readonly CheckRun[]): CiConclusion {
   if (runs.some((r) => r.conclusion === "failure" || r.conclusion === "timed_out")) {
     return "failure";
   }
+  // Один зелений job не підтверджує решту (скасовані, пропущені чи невідомі).
+  if (runs.some((r) => typeof r.name !== "string" || !r.name.trim())) return "unknown";
+  if (runs.some((r) => r.status !== "completed" && !WAITING.has(r.status ?? ""))) {
+    return "unknown";
+  }
   // «Ще йде» — не «впала»: інакше кожен пуш піднімав би тривогу.
   if (runs.some((r) => r.status !== "completed")) return "pending";
-  return runs.some((r) => r.conclusion === "success") ? "success" : "unknown";
+  return runs.every((r) => r.conclusion === "success") ? "success" : "unknown";
+}
+
+/** Validate the observed check-run without trusting an incomplete response. */
+function parseCheckRun(raw: unknown): CheckRun | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const { name, status, conclusion } = raw as Record<string, unknown>;
+  if (
+    typeof name !== "string" ||
+    !name.trim() ||
+    typeof status !== "string" ||
+    (status !== "completed" && !WAITING.has(status)) ||
+    (conclusion !== null && (typeof conclusion !== "string" || !conclusion.trim())) ||
+    (status !== "completed" && conclusion !== null)
+  )
+    return null;
+  return { name, status, conclusion };
+}
+
+/**
+ * A partial page cannot certify a green commit. A confirmed failed code check
+ * on the observed page is still evidence of failure, even with unseen checks.
+ * This verifies the envelope only; it neither fetches more pages nor assumes
+ * the supplied check set equals every repository-required gate.
+ */
+export function ciConclusionFromEnvelope(raw: unknown): CiConclusion {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return "unknown";
+  const { total_count: total, check_runs: items } = raw as Record<string, unknown>;
+  if (!Array.isArray(items)) return "unknown";
+  const valid = items.map(parseCheckRun).filter((run): run is CheckRun => run !== null);
+  if (
+    valid.some(
+      (run) =>
+        isCodeCheck(run) &&
+        run.status === "completed" &&
+        (run.conclusion === "failure" || run.conclusion === "timed_out"),
+    )
+  )
+    return "failure";
+  if (
+    typeof total !== "number" ||
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    total !== items.length ||
+    valid.length !== items.length
+  )
+    return "unknown";
+  return ciConclusionOf(valid);
 }
 
 export interface PipelineFacts {
@@ -75,7 +129,7 @@ export interface PipelineFacts {
   ci: CiConclusion;
 }
 
-export type PipelineLevel = "ok" | "ci-broken" | "deploy-stuck" | "unknown";
+export type PipelineLevel = "ok" | "ci-broken" | "deploy-stuck" | "pending" | "unknown";
 
 export interface PipelineAssessment {
   level: PipelineLevel;
@@ -104,15 +158,29 @@ export function assessPipeline(facts: PipelineFacts, now: number): PipelineAsses
     };
   }
 
+  const sameCommit = facts.deployedSha === facts.headSha;
   if (facts.ci === "failure") {
     return {
       level: "ci-broken",
-      reason: "перевірка на верхівці гілки червона — звідси не поїде нічого",
-      behindMs: facts.headAt === null ? null : Math.max(0, now - facts.headAt),
+      reason: sameCommit
+        ? "збірка відповідає верхівці гілки, але перевірка цього коміту червона"
+        : "перевірка на верхівці гілки червона — звідси не поїде нічого",
+      behindMs: sameCommit ? 0 : facts.headAt === null ? null : Math.max(0, now - facts.headAt),
     };
   }
 
-  if (facts.deployedSha === facts.headSha) {
+  // Без підтвердженої перевірки не приписуємо відставання деплою і не
+  // закриваємо попередню тривогу, навіть коли коміти вже збіглися.
+  if (facts.ci !== "success") {
+    return {
+      level: facts.ci === "pending" ? "pending" : "unknown",
+      reason:
+        (sameCommit ? "коміти збігаються; " : "збірка відстала; ") +
+        (facts.ci === "pending" ? "перевірка ще триває" : "результат перевірки не підтверджено"),
+      behindMs: sameCommit ? 0 : facts.headAt === null ? null : Math.max(0, now - facts.headAt),
+    };
+  }
+  if (sameCommit) {
     return { level: "ok", reason: "збірка відповідає верхівці гілки", behindMs: 0 };
   }
 
@@ -131,12 +199,16 @@ export function assessPipeline(facts: PipelineFacts, now: number): PipelineAsses
 
   const behindMs = Math.max(0, now - facts.headAt);
   if (behindMs < DEPLOY_GRACE_MS) {
-    return { level: "ok", reason: "збірка відстала, але деплой ще в дорозі", behindMs };
+    return {
+      level: "pending",
+      reason: "збірка відстала, але час очікування ще не минув",
+      behindMs,
+    };
   }
 
   return {
     level: "deploy-stuck",
-    reason: "перевірка не червона, але збірка так і не оновилась — став конвеєр",
+    reason: "спостережені перевірки успішні, але збірка так і не оновилась — став конвеєр",
     behindMs,
   };
 }
@@ -158,10 +230,11 @@ const SHORT = (sha: string | null) => (sha ? sha.slice(0, 7) : "—");
  */
 export function pipelineLine(a: PipelineAssessment, facts: PipelineFacts): string | null {
   if (a.level === "ok") return null;
-  if (a.level === "unknown") return `⚙️ Конвеєр: ${a.reason}`;
-  const behind = a.behindMs === null ? "" : ` (${hours(a.behindMs)})`;
+  if (a.level === "unknown" || a.level === "pending") return `⚙️ Конвеєр: ${a.reason}`;
+  const sameFailed = a.level === "ci-broken" && facts.deployedSha === facts.headSha;
+  const behind = a.behindMs === null || sameFailed ? "" : ` (${hours(a.behindMs)})`;
   return [
-    `🛑 <b>Код не доїжджає до людей</b>${behind}`,
+    `🛑 <b>${sameFailed ? "Перевірка збірки червона" : "Код не доїжджає до людей"}</b>${behind}`,
     a.reason,
     `Зібрано з <code>${SHORT(facts.deployedSha)}</code>, у гілці <code>${SHORT(facts.headSha)}</code>`,
   ].join("\n");
@@ -175,13 +248,18 @@ export function pipelineLine(a: PipelineAssessment, facts: PipelineFacts): strin
  * червона перевірка — лагодити код, застряглий деплой — лагодити розгортання.
  */
 export function renderPipelineAlert(a: PipelineAssessment, facts: PipelineFacts): string {
-  const behind = a.behindMs === null ? "" : ` вже ${hours(a.behindMs)}`;
+  const behind =
+    a.behindMs === null || (a.level === "ci-broken" && facts.deployedSha === facts.headSha)
+      ? ""
+      : ` вже ${hours(a.behindMs)}`;
   const head = `Зібрано з <code>${SHORT(facts.deployedSha)}</code>, у гілці <code>${SHORT(facts.headSha)}</code>.`;
   if (a.level === "ci-broken") {
     return [
       `🛑 <b>Перевірка червона${behind}</b>`,
       "",
-      "Звідси не поїде нічого: усе написане лишається в гілці, а люди далі бачать стару збірку.",
+      facts.deployedSha === facts.headSha
+        ? "Збірка відповідає верхівці гілки, але перевірка цього коміту червона."
+        : "Звідси не поїде нічого: усе написане лишається в гілці, а люди далі бачать стару збірку.",
       head,
       "",
       "<i>Лагодити треба код. Найчастіша причина — лок не збігається з package.json: тоді встановлення падає ще до тестів.</i>",
@@ -190,7 +268,7 @@ export function renderPipelineAlert(a: PipelineAssessment, facts: PipelineFacts)
   return [
     `🛑 <b>Збірка не оновлюється${behind}</b>`,
     "",
-    "Перевірка не червона, тобто код здоровий, — але розгортання не забрало його.",
+    "Спостережені перевірки завершились успішно, але розгортання не забрало збірку.",
     head,
     "",
     "<i>Лагодити треба розгортання, не код: чи не вимкнено автодеплой, чи з тієї гілки він збирає, чи не падає сама збірка.</i>",
@@ -214,14 +292,14 @@ export function renderPipelineRecovered(facts: PipelineFacts): string {
  * поломку, і з поломки — сказати треба обовʼязково, інакше власник не дізнається
  * ні що зламалось, ні що полагодилось.
  *
- * `unknown` навмисно не будить нікого: «не змогли спитати» — це майже завжди
- * мережа, і будити на кожен збій мережі означає знецінити всі повідомлення.
+ * `pending` та `unknown` не будять нікого і не закривають стару тривогу:
+ * ще немає підтвердженого результату, тож не можна оголошувати одужання.
  */
 export function pipelineNotice(
   level: PipelineLevel,
   lastNotified: PipelineLevel | null,
 ): "alert" | "recovered" | null {
-  if (level === "unknown") return null;
+  if (level === "unknown" || level === "pending") return null;
   if (level === lastNotified) return null;
   if (level === "ok") {
     // Одужання варте слова лише після справжньої поломки.
