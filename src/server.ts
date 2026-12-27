@@ -51,8 +51,7 @@ import { renderErrorPage } from "./lib/error-page";
 import { buildStamp, renderBuild } from "./lib/build-info";
 import {
   assessPipeline,
-  ciConclusionOf,
-  type CheckRun,
+  ciConclusionFromEnvelope,
   pipelineLine,
   pipelineNotice,
   renderPipelineAlert,
@@ -5359,8 +5358,7 @@ async function fetchCiConclusion(sha: string): Promise<CiConclusion> {
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) return "unknown";
-    const body = (await res.json()) as { check_runs?: CheckRun[] };
-    return ciConclusionOf(body.check_runs ?? []);
+    return ciConclusionFromEnvelope(await res.json());
   } catch {
     return "unknown";
   }
