@@ -115,12 +115,12 @@ export async function probe(
       // Обрізаємо: проба має діагностувати, а не переносити дані.
       ...(looksJson && text.length <= 600 ? { sample: text.slice(0, 600) } : {}),
     };
-  } catch (err) {
+  } catch {
     return {
       source: name,
       ok: false,
       ms: null,
-      detail: err instanceof Error ? err.message : String(err),
+      detail: controller.signal.aborted ? "Час очікування вичерпано" : "Проба недоступна",
     };
   } finally {
     clearTimeout(timer);
